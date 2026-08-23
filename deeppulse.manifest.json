@@ -1,7 +1,7 @@
 {
   "name": "DeepPulse",
-  "version": "1.42.2",
-  "minimumDesktopVersion": "1.42.2",
+  "version": "1.42.3",
+  "minimumDesktopVersion": "1.42.3",
   "capabilities": [
     "deepseek-harness-bridge-v2",
     "deepseek-harness-bridge-v3",
@@ -69,6 +69,7 @@
     "research-workflow-permissions-v1",
     "research-workflow-delete-v1",
     "research-result-cards-v1",
+    "research-result-cards-v2",
     "research-template-parameters-v1",
     "research-run-comparison-v1",
     "research-workflow-lineage-v1",

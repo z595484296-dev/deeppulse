@@ -1,9 +1,9 @@
 /* 深脉 DeepPulse — 策略页（情绪周期策略引擎 · 复盘与日记） */
 
-import { api } from '../api.js?v=1.42.2';
-import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.2';
-import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.2';
-import { EMBEDDED, generateWithDeepSeek } from '../bridge.js?v=1.42.2';
+import { api } from '../api.js?v=1.42.3';
+import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.3';
+import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.3';
+import { EMBEDDED, generateWithDeepSeek } from '../bridge.js?v=1.42.3';
 
 let built = false;
 let lastEm = null;   // 最近一次情绪数据（导出复盘/日历用）
@@ -665,6 +665,16 @@ export function init(container) {
     }
     if (action === 'ask') {
       document.dispatchEvent(new CustomEvent('ask-research-workflow', { detail: { workflow } }));
+      return;
+    }
+    if (action === 'evidence') {
+      const timeline = button.closest('.workflow-item')?.querySelector('.workflow-evidence-timeline');
+      const runDetail = button.closest('.workflow-item')?.querySelector('.workflow-run');
+      if (runDetail) runDetail.open = true;
+      if (timeline) {
+        timeline.open = true;
+        timeline.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
+      }
       return;
     }
     if (action === 'copy') {
@@ -1517,8 +1527,20 @@ function renderResearchWorkflows(container) {
     const sourceTags = (item.sources || []).map(id => `<span>${esc(sources[id]?.label || id)}</span>`).join('');
     const runRows = results.map(row => `<li data-status="${esc(row.status)}"><b>${esc(sources[row.sourceId]?.label || row.sourceId)}</b><span>${esc(row.summary || row.error || '无摘要')}</span><em>${esc(row.upstream || row.status)}</em></li>`).join('');
     const cardSummary = card?.summary || {};
-    const resultCard = card ? `<section class="workflow-result-card" aria-label="研究结果卡">
-      <div class="workflow-result-head"><b>研究结果卡</b><span>${Number(cardSummary.usableSources || 0)}/${Number(cardSummary.selectedSources || 0)} 来源可用 · ${Number(cardSummary.evidenceItems || 0)} 条候选证据</span></div>
+    const readiness = card?.readiness || {};
+    const readinessLabels = { insufficient: 'red', needs_review: 'amber', review_ready: 'cyan' };
+    const keyFacts = card?.keyFacts || [];
+    const resultCard = card ? `<section class="workflow-result-card" data-readiness="${esc(readiness.status || 'legacy')}" aria-label="研究结果">
+      <div class="workflow-result-head"><b>研究结果</b><span>${Number(cardSummary.usableSources || 0)}/${Number(cardSummary.selectedSources || 0)} 来源可用 · 数据时点 ${esc(formatHypothesisTime(card.generatedAt))}</span></div>
+      <div class="workflow-result-answer">
+        <span class="badge ${readinessLabels[readiness.status] || 'gray'}">${esc(readiness.label || '待人工判断')}</span>
+        <div><h3>${esc(readiness.headline || '事实材料已收集，尚待人工判断')}</h3><p>${esc(readiness.summary || card.boundary || '')}</p></div>
+      </div>
+      ${keyFacts.length ? `<section class="workflow-key-facts"><h4>本次确认到的事实与线索</h4><ol>${keyFacts.map(row => `<li data-kind="${esc(row.kind || 'fact')}"><div><b>${esc(row.title)}</b><span>${esc(row.detail || '')}</span></div><small>${esc(sources[row.sourceId]?.label || row.sourceId)}${row.asOf ? ` · ${esc(formatHypothesisTime(row.asOf))}` : ''}${row.kind === 'context' ? ' · 背景线索，非因果证据' : ''}${row.url ? ` · <a href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">查看原文</a>` : ''}</small></li>`).join('')}</ol></section>` : '<div class="workflow-result-empty">本次没有形成可展示的事实摘要。</div>'}
+      ${(card.limitations || []).length ? `<section class="workflow-result-limitations"><h4>为什么现在还不能直接下结论</h4><ul>${card.limitations.map(row => `<li>${esc(row)}</li>`).join('')}</ul></section>` : ''}
+      ${(card.nextChecks || []).length ? `<section class="workflow-next-checks"><h4>下一步最值得补什么</h4><ol>${card.nextChecks.map(row => `<li>${esc(row)}</li>`).join('')}</ol></section>` : ''}
+      <div class="workflow-result-actions"><button class="btn sm" data-wf-action="evidence" data-wf-id="${esc(item.id)}">查看完整证据</button><button class="btn sm primary" data-wf-action="ask" data-wf-id="${esc(item.id)}">让 DeepSeek 综合研判</button></div>
+      <details class="workflow-source-health"><summary>数据采集与来源健康度</summary>
       <div class="workflow-result-metrics">
         <span><b>${Number(cardSummary.gapCount || 0)}</b>缺口</span>
         <span><b>${Number(cardSummary.staleItems || 0)}</b>陈旧项</span>
@@ -1527,6 +1549,7 @@ function renderResearchWorkflows(container) {
       </div>
       ${(card.sameUpstream || []).length ? `<div class="workflow-lineage-warn"><b>同源提示</b>${card.sameUpstream.map(row => `<span>${esc(row.group)}：${(row.sourceIds || []).map(id => esc(sources[id]?.label || id)).join(' / ')}</span>`).join('')}</div>` : ''}
       ${(card.gaps || []).length ? `<details class="workflow-gaps"><summary>查看 ${Number(cardSummary.gapCount || 0)} 项待核对缺口</summary><ul>${card.gaps.map(row => `<li><b>${esc(sources[row.sourceId]?.label || row.sourceId)}</b><span>${esc(row.message)}</span></li>`).join('')}</ul></details>` : '<div class="workflow-result-ok">本次所选来源均返回了可展示证据；仍不代表研究问题已经成立。</div>'}
+      </details>
       <small>${esc(card.boundary || '本卡片不自动生成结论。')}</small>
     </section>` : '';
     const comparison = item.runComparison;

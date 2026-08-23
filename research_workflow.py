@@ -128,15 +128,18 @@ def _walk_lineage(value, groups, dates, freshness, depth=0):
 
 
 def build_result_card(item, run):
-    """Build a factual, traceable card; never decide whether the thesis is true."""
+    """Build a readable, factual research brief without inventing a conclusion."""
     workflow = item if isinstance(item, dict) else {}
     value = run if isinstance(run, dict) else {}
+    target = workflow.get('target') if isinstance(workflow.get('target'), dict) else {}
     selected = list(workflow.get('sources') or [])[:5]
     rows = []
     group_sources = {}
     gaps = []
+    highlights = []
     evidence_total = 0
     stale_total = 0
+    has_price_history = False
     for result in value.get('results') if isinstance(value.get('results'), list) else []:
         if not isinstance(result, dict):
             continue
@@ -158,6 +161,66 @@ def build_result_card(item, run):
         evidence_count = len(evidence)
         evidence_total += evidence_count
         stale_total += int(freshness.get('stale') or 0)
+        for evidence_index, fact in enumerate(evidence):
+            if not isinstance(fact, dict):
+                continue
+            evidence_id = _text(fact.get('id'), 120) or '%s:%d' % (source_id, evidence_index)
+            if source_id == 'official_disclosures':
+                title = _text(fact.get('title'), 260)
+                if title and len([row for row in highlights if row.get('sourceId') == source_id]) < 3:
+                    raw_url = _text(fact.get('url'), 500)
+                    highlights.append({
+                        'kind': 'official', 'sourceId': source_id, 'evidenceId': evidence_id,
+                        'title': title, 'detail': '公司官方披露',
+                        'asOf': _text(fact.get('publishedAt') or fact.get('date'), 80),
+                        'url': raw_url if re.match(r'^https?://', raw_url, re.I) else '',
+                    })
+            elif source_id in {'market_quote', 'tdx_local'}:
+                history_keys = ('klines', 'candles', 'bars', 'history', 'series')
+                has_price_history = has_price_history or any(
+                    isinstance(fact.get(key), list) and len(fact.get(key)) >= 10
+                    for key in history_keys)
+                price = fact.get('price')
+                pct = fact.get('pct')
+                if price is not None and len([row for row in highlights if row.get('sourceId') == source_id]) < 1:
+                    detail = '现价 %s' % price
+                    if pct is not None:
+                        try:
+                            detail += '，当日涨跌幅 %+.2f%%' % float(pct)
+                        except (TypeError, ValueError):
+                            detail += '，当日涨跌幅 %s' % _text(pct, 30)
+                    if fact.get('low') is not None and fact.get('high') is not None:
+                        detail += '，日内 %s–%s' % (fact.get('low'), fact.get('high'))
+                    highlights.append({
+                        'kind': 'market', 'sourceId': source_id, 'evidenceId': evidence_id,
+                        'title': '%s行情快照' % (_text(fact.get('name'), 100) or target.get('name') or target.get('code') or '标的'),
+                        'detail': detail, 'asOf': _text(result.get('fetchedAt'), 80), 'url': '',
+                    })
+            elif source_id == 'akshare_macro' and len([row for row in highlights if row.get('sourceId') == source_id]) < 2:
+                metrics = fact.get('metrics') if isinstance(fact.get('metrics'), list) else []
+                metric = next((row for row in metrics if isinstance(row, dict) and row.get('value') is not None), None)
+                if metric:
+                    highlights.append({
+                        'kind': 'context', 'sourceId': source_id,
+                        'evidenceId': _text(metric.get('id'), 120) or evidence_id,
+                        'title': _text(metric.get('label'), 160) or _text(fact.get('label'), 160) or '宏观背景',
+                        'detail': '%s%s' % (metric.get('value'), _text(metric.get('unit'), 20)),
+                        'asOf': _text(metric.get('asOf'), 80), 'url': '',
+                    })
+            elif source_id == 'event_news' and len([row for row in highlights if row.get('sourceId') == source_id]) < 2:
+                event = fact.get('event') if isinstance(fact.get('event'), dict) else fact
+                title = _text(event.get('title'), 260)
+                if title:
+                    rules = fact.get('rules') if isinstance(fact.get('rules'), list) else []
+                    relation = next((_text(row.get('reason'), 220) for row in rules
+                                     if isinstance(row, dict) and row.get('reason')), '')
+                    highlights.append({
+                        'kind': 'context', 'sourceId': source_id, 'evidenceId': evidence_id,
+                        'title': title,
+                        'detail': relation or '市场事件线索；相关性不等于因果。',
+                        'asOf': _text(event.get('scheduledAt') or event.get('observedAt'), 80),
+                        'url': '',
+                    })
         if status != 'ok':
             gaps.append({
                 'sourceId': source_id, 'kind': 'source_' + status,
@@ -195,14 +258,51 @@ def build_result_card(item, run):
         for group, source_ids in sorted(group_sources.items()) if len(source_ids) > 1
     ]
     usable = sum(row['status'] == 'ok' for row in rows)
-    target = workflow.get('target') if isinstance(workflow.get('target'), dict) else {}
+    question = _text(workflow.get('question'), 1200)
+    timing_question = bool(re.search(
+        r'买卖点|买点|卖点|入场|离场|建仓|减仓|加仓|止损|目标价|price\s*target',
+        question, re.I))
+    limitations = [_text(row.get('message'), 240) for row in gaps if row.get('message')]
+    next_checks = []
+    if timing_question and not has_price_history:
+        limitations.insert(0, '缺少连续 K 线、成交量与相对强弱序列，当前单点行情不能用于识别买卖点。')
+        next_checks.append('补充至少 60 个交易日的 K 线、成交额和相对强弱，再核对趋势与波动结构。')
+        next_checks.append('先明确买点、卖点和失效条件，避免把事后价格变化包装成信号。')
+    if any(row.get('sourceId') == 'tdx_local' for row in gaps):
+        next_checks.append('通达信恢复后重新执行本流程，补齐本地行情交叉验证。')
+    if any(row.get('sourceId') == 'official_disclosures' for row in highlights):
+        next_checks.append('打开最近官方公告原文，核对正文、日期与研究问题的直接关系。')
+    if timing_question and not has_price_history:
+        readiness = {
+            'status': 'insufficient', 'label': '证据不足',
+            'headline': '本次证据不足以判断买卖点',
+            'summary': '已收集公告、单点行情和市场背景，但尚未形成可复核的连续量价结构；不能据此给出买入或卖出判断。',
+        }
+    elif evidence_total == 0:
+        readiness = {
+            'status': 'insufficient', 'label': '暂无证据',
+            'headline': '本次尚未形成可核对的研究事实',
+            'summary': '来源运行记录已保存，但没有返回可展示证据。',
+        }
+    elif gaps:
+        readiness = {
+            'status': 'needs_review', 'label': '待补证',
+            'headline': '已形成事实底稿，但仍有来源缺口',
+            'summary': '可以先核对现有事实，但缺失来源可能影响完整性，暂不应形成方向性结论。',
+        }
+    else:
+        readiness = {
+            'status': 'review_ready', 'label': '待判断',
+            'headline': '事实底稿已形成，等待人工回答研究问题',
+            'summary': '以下内容是可追溯事实与背景线索；系统未自动把相关性解释为因果或交易信号。',
+        }
     card = {
-        'modelVersion': 'research-result-card-v1',
+        'modelVersion': 'research-result-card-v2',
         'workflowId': _text(workflow.get('id'), 180),
         'runId': _text(value.get('id'), 180),
         'generatedAt': _text(value.get('ranAt'), 80) or _iso(),
         'title': _text(workflow.get('title'), 240),
-        'question': _text(workflow.get('question'), 1200),
+        'question': question,
         'target': {
             'type': _text(target.get('type'), 30),
             'code': _text(target.get('code'), 20),
@@ -215,16 +315,29 @@ def build_result_card(item, run):
             'gapCount': len(gaps), 'sameUpstreamGroups': len(duplicates),
         },
         'sources': rows,
+        'readiness': readiness,
+        'keyFacts': highlights[:8],
+        'limitations': list(dict.fromkeys(limitations))[:8],
+        'nextChecks': list(dict.fromkeys(next_checks))[:6],
         'gaps': gaps[:12],
         'sameUpstream': duplicates[:8],
         'reviewState': 'waiting_for_user',
         'automaticConclusion': False,
         'automaticTradingAction': False,
-        'boundary': '本卡片只整理本次可见事实、来源血缘与缺口，不判断研究问题是否成立。',
+        'boundary': '本卡片区分可确认事实、背景线索与证据缺口；不会自动把线索升级为因果、买卖点或投资建议。',
     }
     card['reviewDraft'] = '\n'.join([
         '【研究流程复盘草稿】',
         '研究问题：' + (card['question'] or '待补充'),
+        '结论状态：' + readiness['headline'],
+        readiness['summary'],
+        '',
+        '已确认事实：',
+        *[('- %s：%s' % (row['title'], row['detail'])).strip('：') for row in card['keyFacts'][:6]],
+        '',
+        '证据限制：',
+        *[('- ' + row) for row in card['limitations']],
+        '',
         '本次结果：%d/%d 个来源可用，共 %d 条候选证据。' % (
             usable, len(selected), evidence_total),
         '需核对：%d 项缺口，%d 组相同最终上游，%d 条陈旧指标。' % (
@@ -721,7 +834,8 @@ def workflow_snapshot(items, now=None):
             card_output = ('dashboard_card' in (item.get('outputs') or []) or
                            'review_note' in (item.get('outputs') or []))
             if (card_output and isinstance(latest, dict) and
-                    not isinstance(latest.get('resultCard'), dict)):
+                    (not isinstance(latest.get('resultCard'), dict) or
+                     latest.get('resultCard', {}).get('modelVersion') != 'research-result-card-v2')):
                 latest['resultCard'] = build_result_card(item, latest)
             item['latestRun'] = latest
             if len(runs) >= 2:

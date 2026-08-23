@@ -1,0 +1,26 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+
+const strategy = await readFile(new URL('../web/js/pages/strategy.js', import.meta.url), 'utf8');
+const workflow = await readFile(new URL('../research_workflow.py', import.meta.url), 'utf8');
+
+test('research result leads with an answer and readable evidence instead of counters', () => {
+  assert.match(strategy, /研究结果<\/b>/);
+  assert.match(strategy, /本次确认到的事实与线索/);
+  assert.match(strategy, /为什么现在还不能直接下结论/);
+  assert.match(strategy, /下一步最值得补什么/);
+  assert.match(strategy, /data-wf-action="evidence"/);
+  assert.match(strategy, /让 DeepSeek 综合研判/);
+  assert.match(strategy, /数据采集与来源健康度/);
+});
+
+test('result contract distinguishes facts context limitations and readiness', () => {
+  assert.match(workflow, /research-result-card-v2/);
+  assert.match(workflow, /'readiness': readiness/);
+  assert.match(workflow, /'keyFacts': highlights/);
+  assert.match(workflow, /'limitations':/);
+  assert.match(workflow, /'nextChecks':/);
+  assert.match(workflow, /本次证据不足以判断买卖点/);
+  assert.match(workflow, /不会自动把线索升级为因果、买卖点或投资建议/);
+});

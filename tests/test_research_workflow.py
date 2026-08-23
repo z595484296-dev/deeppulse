@@ -150,6 +150,8 @@ class ResearchWorkflowTests(unittest.TestCase):
         self.assertEqual(len(run['results']), 1)
         self.assertFalse(run['automaticConclusion'])
         self.assertEqual(run['resultCard']['reviewState'], 'waiting_for_user')
+        self.assertEqual(run['resultCard']['modelVersion'], 'research-result-card-v2')
+        self.assertEqual(run['resultCard']['keyFacts'][0]['kind'], 'official')
         self.assertFalse(run['resultCard']['automaticConclusion'])
         self.assertEqual(updated['lastRunAt'], '2026-08-21T10:00:00+08:00')
 
@@ -180,8 +182,57 @@ class ResearchWorkflowTests(unittest.TestCase):
         self.assertEqual(card['summary']['sameUpstreamGroups'], 1)
         self.assertEqual(card['sameUpstream'][0]['group'], 'eastmoney')
         self.assertEqual(card['gaps'][0]['sourceId'], 'official_disclosures')
+        self.assertEqual(card['readiness']['status'], 'needs_review')
+        self.assertTrue(card['keyFacts'])
         self.assertIn('我的结论：待填写', card['reviewDraft'])
         self.assertFalse(card['automaticTradingAction'])
+
+    def test_result_card_explains_when_timing_question_lacks_price_history(self):
+        item = {
+            'id': 'workflow:timing', 'title': '工业富联买卖点研究',
+            'question': '工业富联买卖点研究',
+            'target': {'type': 'stock', 'code': '601138', 'name': '工业富联'},
+            'sources': ['official_disclosures', 'market_quote', 'tdx_local'],
+        }
+        run = {
+            'id': 'workflow-run:timing', 'ranAt': NOW.isoformat(),
+            'results': [
+                {'sourceId': 'official_disclosures', 'status': 'ok', 'upstream': '巨潮资讯',
+                 'evidence': [{'id': 'notice-1', 'title': '关于首次回购股份的公告',
+                               'date': '2026-08-20', 'url': 'https://example.com/a.pdf'}]},
+                {'sourceId': 'market_quote', 'status': 'ok', 'upstream': '公开行情',
+                 'fetchedAt': NOW.isoformat(), 'evidence': [{
+                     'name': '工业富联', 'price': 62.84, 'pct': 1.14,
+                     'low': 61.38, 'high': 63.38,
+                 }]},
+                {'sourceId': 'tdx_local', 'status': 'unavailable',
+                 'error': 'TQ-Local 连接失败', 'evidence': []},
+            ],
+        }
+        card = build_result_card(item, run)
+        self.assertEqual(card['readiness']['status'], 'insufficient')
+        self.assertIn('不足以判断买卖点', card['readiness']['headline'])
+        self.assertTrue(any('连续 K 线' in row for row in card['limitations']))
+        self.assertTrue(any('60 个交易日' in row for row in card['nextChecks']))
+        self.assertEqual(card['keyFacts'][0]['title'], '关于首次回购股份的公告')
+        self.assertIn('62.84', card['keyFacts'][1]['detail'])
+        self.assertIn('结论状态：本次证据不足以判断买卖点', card['reviewDraft'])
+
+    def test_snapshot_upgrades_legacy_result_card_without_rewriting_history(self):
+        preview = preview_workflow(draft(reminderEnabled=False), now=NOW)
+        item = create_workflow(
+            preview, [row['id'] for row in preview['permissions']] + ['confirm:create'], NOW)
+        item['runs'] = [{
+            'id': 'workflow-run:legacy', 'ranAt': NOW.isoformat(),
+            'results': [{'sourceId': 'market_quote', 'status': 'ok',
+                         'evidence': [{'name': '工业富联', 'price': 60.0, 'pct': 0.5}]}],
+            'resultCard': {'modelVersion': 'research-result-card-v1'},
+        }]
+        snapshot = workflow_snapshot([item], now=NOW)
+        self.assertEqual(snapshot['items'][0]['latestRun']['resultCard']['modelVersion'],
+                         'research-result-card-v2')
+        self.assertEqual(item['runs'][0]['resultCard']['modelVersion'],
+                         'research-result-card-v1')
 
     def test_run_comparison_reports_collection_changes_without_direction(self):
         item = {
