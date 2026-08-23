@@ -4,7 +4,11 @@
 > 一台放在桌面上的金融工作台：以 A 股**情绪周期分析**为核心，
 > 把涨停、连板、炸板、溢价、宽度、量能与资金流，压缩成一颗 0-100° 的**情绪温度**。
 
-![version](https://img.shields.io/badge/version-1.42.4-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+![version](https://img.shields.io/badge/version-1.42.5-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+
+### 连续量价研究（v1.42.5）
+
+买卖点、趋势、支撑压力和量价类研究不再只保存单点行情：执行时自动读取最多 90 个交易日的前复权日 K、成交量与成交额，并计算同区间相对上证指数强弱。数据链按通达信 TQ-Local → 东方财富 → 腾讯降级；所有来源、区间与缺口随运行冻结，系统不自动输出买卖或仓位结论。
 
 ### 可读研究结果（v1.42.3）
 

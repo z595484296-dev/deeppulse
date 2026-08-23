@@ -212,7 +212,7 @@ UA_HEADERS = {
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'  # 东财公开 token
 TDX_ENABLED = os.environ.get('DEEPPULSE_TDX_ENABLED', '1').strip().lower() not in ('0', 'false', 'off')
 TDX_HOST = '127.0.0.1:17709'
-VERSION = '1.42.4'
+VERSION = '1.42.5'
 
 _desktop_heartbeat_lock = threading.Lock()
 _desktop_heartbeat = {
@@ -5209,7 +5209,112 @@ def preview_research_workflow(draft):
     return preview_workflow(draft, research_workflow_environment(), now_bj())
 
 
-def _workflow_quote_result(source_id, quote, fetched_at):
+_WORKFLOW_TIMING_QUESTION = re.compile(
+    r'买卖点|买点|卖点|入场|离场|建仓|减仓|加仓|止损|目标价|'
+    r'支撑位|压力位|趋势|量价|price\s*target', re.I)
+
+
+def _workflow_needs_price_history(item):
+    return bool(_WORKFLOW_TIMING_QUESTION.search(str((item or {}).get('question') or '')))
+
+
+def _workflow_history_rows(payload, limit=90):
+    clean = []
+    for row in (payload or {}).get('rows') or []:
+        if not isinstance(row, dict):
+            continue
+        date_value = str(row.get('date') or '')[:20]
+        try:
+            close = float(row.get('close'))
+        except (TypeError, ValueError):
+            continue
+        clean.append({
+            'date': date_value, 'open': row.get('open'), 'close': close,
+            'high': row.get('high'), 'low': row.get('low'),
+            'volume': row.get('volume'), 'amount': row.get('amount'),
+        })
+    return clean[-max(20, min(int(limit), 120)):]
+
+
+def _workflow_series_metrics(history, benchmark=None):
+    rows = [row for row in history or [] if isinstance(row, dict)]
+    closes = [float(row['close']) for row in rows if row.get('close') is not None]
+    if len(closes) < 2:
+        return {}
+    lows = [float(row['low']) for row in rows if row.get('low') is not None]
+    highs = [float(row['high']) for row in rows if row.get('high') is not None]
+    volume_count = sum(float(row.get('volume') or 0) > 0 for row in rows)
+    amount_count = sum(float(row.get('amount') or 0) > 0 for row in rows)
+    metrics = {
+        'observations': len(rows), 'startDate': rows[0].get('date'),
+        'endDate': rows[-1].get('date'),
+        'returnPct': round((closes[-1] / closes[0] - 1) * 100, 2) if closes[0] else None,
+        'rangeLow': min(lows) if lows else None, 'rangeHigh': max(highs) if highs else None,
+        'volumeCoverage': round(volume_count / len(rows), 4),
+        'amountCoverage': round(amount_count / len(rows), 4),
+    }
+    benchmark_rows = [row for row in benchmark or [] if isinstance(row, dict)]
+    benchmark_by_date = {str(row.get('date') or ''): row for row in benchmark_rows}
+    common = [(row, benchmark_by_date.get(str(row.get('date') or ''))) for row in rows]
+    common = [(stock, index) for stock, index in common
+              if isinstance(index, dict) and index.get('close') is not None]
+    if len(common) >= 10:
+        stock_start, stock_end = float(common[0][0]['close']), float(common[-1][0]['close'])
+        index_start, index_end = float(common[0][1]['close']), float(common[-1][1]['close'])
+        stock_return = (stock_end / stock_start - 1) * 100 if stock_start else None
+        index_return = (index_end / index_start - 1) * 100 if index_start else None
+        if stock_return is not None and index_return is not None:
+            relative_series = []
+            for stock_row, index_row in common:
+                stock_close, index_close = float(stock_row['close']), float(index_row['close'])
+                stock_index = stock_close / stock_start * 100 if stock_start else None
+                benchmark_index = index_close / index_start * 100 if index_start else None
+                if stock_index is None or benchmark_index is None:
+                    continue
+                relative_series.append({
+                    'date': stock_row.get('date'),
+                    'stockIndex': round(stock_index, 4),
+                    'benchmarkIndex': round(benchmark_index, 4),
+                    'excessPct': round(stock_index - benchmark_index, 4),
+                })
+            metrics['relativeStrength'] = {
+                'benchmarkCode': '000001', 'benchmarkName': '上证指数',
+                'observations': len(common), 'startDate': common[0][0].get('date'),
+                'endDate': common[-1][0].get('date'),
+                'stockReturnPct': round(stock_return, 2),
+                'benchmarkReturnPct': round(index_return, 2),
+                'excessReturnPct': round(stock_return - index_return, 2),
+                'series': relative_series,
+            }
+    return metrics
+
+
+def _workflow_history_payload(code, *, local_only=False, count=90):
+    price_payload = (tdx_read_kline(code, count, 101, 1) if local_only
+                     else kline_with_fallback(code, 101, 1, count))
+    history = _workflow_history_rows(price_payload, count)
+    benchmark = []
+    benchmark_payload = None
+    if not local_only:
+        benchmark_payload = sh_index_kline(count)
+        benchmark = _workflow_history_rows(benchmark_payload, count)
+    source_name = str(price_payload.get('source_name') or price_payload.get('source') or '')[:120]
+    benchmark_source = str((benchmark_payload or {}).get('source_name') or
+                           (benchmark_payload or {}).get('source') or '')[:120]
+    return {
+        'history': history,
+        'historySource': source_name,
+        'historyLineage': {'upstream': source_name},
+        'historyMetrics': _workflow_series_metrics(history, benchmark),
+        'benchmark': {
+            'code': '000001', 'name': '上证指数', 'history': benchmark,
+            'source': {'upstream': benchmark_source},
+        } if benchmark else None,
+    }
+
+
+def _workflow_quote_result(source_id, quote, fetched_at, history_payload=None,
+                           history_error=''):
     price = quote.get('price')
     previous = quote.get('prev_close')
     pct = quote.get('pct')
@@ -5219,18 +5324,28 @@ def _workflow_quote_result(source_id, quote, fetched_at):
         except (TypeError, ValueError, ZeroDivisionError):
             pct = None
     upstream = str(quote.get('source_name') or quote.get('source') or '')[:120]
+    evidence = {
+        'code': quote.get('code'), 'name': quote.get('name'), 'price': price,
+        'prevClose': previous, 'pct': pct, 'high': quote.get('high'),
+        'low': quote.get('low'), 'amount': quote.get('amount'),
+        'source': quote.get('source'), 'sourceName': quote.get('source_name'),
+    }
+    if isinstance(history_payload, dict):
+        evidence.update({key: value for key, value in history_payload.items() if value is not None})
+    if history_error:
+        evidence['historyError'] = str(history_error)[:240]
+    observations = ((evidence.get('historyMetrics') or {}).get('observations')
+                    if isinstance(evidence.get('historyMetrics'), dict) else 0)
+    history_note = '；连续日 K %d 条' % observations if observations else ''
     return {
-        'sourceId': source_id, 'status': 'ok', 'fetchedAt': fetched_at,
+        'sourceId': source_id, 'status': 'degraded' if history_error else 'ok',
+        'fetchedAt': fetched_at,
         'upstream': upstream,
-        'summary': '%s %s，现价 %s，涨跌幅 %s%%' % (
+        'summary': '%s %s，现价 %s，涨跌幅 %s%%%s' % (
             quote.get('code') or '', quote.get('name') or '',
-            '--' if price is None else price, '--' if pct is None else pct),
-        'evidence': [{
-            'code': quote.get('code'), 'name': quote.get('name'), 'price': price,
-            'prevClose': previous, 'pct': pct, 'high': quote.get('high'),
-            'low': quote.get('low'), 'amount': quote.get('amount'),
-            'source': quote.get('source'), 'sourceName': quote.get('source_name'),
-        }],
+            '--' if price is None else price, '--' if pct is None else pct, history_note),
+        'error': str(history_error)[:240],
+        'evidence': [evidence],
     }
 
 
@@ -5238,6 +5353,7 @@ def collect_research_workflow_sources(item):
     """Run only the sources frozen in a user-confirmed active workflow."""
     target = item.get('target') if isinstance(item.get('target'), dict) else {}
     code = normalize_code(str(target.get('code') or ''))
+    needs_history = _workflow_needs_price_history(item)
     results = []
     for source_id in item.get('sources') or []:
         fetched_at = now_bj().isoformat(timespec='seconds')
@@ -5257,9 +5373,25 @@ def collect_research_workflow_sources(item):
                     } for row in rows[:8]],
                 })
             elif source_id == 'market_quote':
-                results.append(_workflow_quote_result(source_id, quote_with_fallback(code), fetched_at))
+                quote = quote_with_fallback(code)
+                history, history_error = None, ''
+                if needs_history:
+                    try:
+                        history = _workflow_history_payload(code, local_only=False, count=90)
+                    except Exception as exc:
+                        history_error = '连续 K 线读取失败：%s' % exc
+                results.append(_workflow_quote_result(
+                    source_id, quote, fetched_at, history, history_error))
             elif source_id == 'tdx_local':
-                results.append(_workflow_quote_result(source_id, tdx_read_quote(code), fetched_at))
+                quote = tdx_read_quote(code)
+                history, history_error = None, ''
+                if needs_history:
+                    try:
+                        history = _workflow_history_payload(code, local_only=True, count=90)
+                    except Exception as exc:
+                        history_error = 'TQ-Local 连续 K 线读取失败：%s' % exc
+                results.append(_workflow_quote_result(
+                    source_id, quote, fetched_at, history, history_error))
             elif source_id == 'akshare_macro':
                 snapshot = akshare_research_snapshot(refresh=True)
                 summary = snapshot.get('summary') or {}
@@ -8270,7 +8402,7 @@ def build_diagnostics_archive(report=None):
 # ---------------------------------------------------------------- HTTP 服务
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'DeepPulse/1.42.4'
+    server_version = 'DeepPulse/1.42.5'
     protocol_version = 'HTTP/1.1'
 
     # ---- 基础
@@ -8443,6 +8575,7 @@ class Handler(BaseHTTPRequestHandler):
                            'research_workflow_permissions': 1,
                            'research_workflow_delete': 1,
                            'research_result_cards': 2,
+                           'research_price_history': 1,
                            'research_template_parameters': 1,
                            'research_run_comparison': 1,
                            'research_workflow_lineage': 1,

@@ -218,6 +218,68 @@ class ResearchWorkflowTests(unittest.TestCase):
         self.assertIn('62.84', card['keyFacts'][1]['detail'])
         self.assertIn('结论状态：本次证据不足以判断买卖点', card['reviewDraft'])
 
+    def test_timing_workflow_collects_price_history_volume_and_relative_strength(self):
+        dates = ['2026%04d' % index for index in range(1, 66)]
+        stock_rows = [{
+            'date': date, 'open': 99 + index, 'close': 100 + index,
+            'high': 101 + index, 'low': 98 + index,
+            'volume': 1000000 + index, 'amount': 50000000 + index,
+        } for index, date in enumerate(dates)]
+        index_rows = [{
+            'date': date, 'open': 2999 + index / 2, 'close': 3000 + index / 2,
+            'high': 3001 + index / 2, 'low': 2998 + index / 2,
+            'volume': 2000000 + index, 'amount': 80000000 + index,
+        } for index, date in enumerate(dates)]
+        item = {
+            'id': 'workflow:history', 'title': '工业富联买卖点研究',
+            'question': '工业富联买卖点研究',
+            'target': {'type': 'stock', 'code': '601138', 'name': '工业富联'},
+            'sources': ['market_quote'], 'outputs': ['dashboard_card'],
+            'status': 'active', 'dueAt': '2026-08-28T15:30:00+08:00',
+        }
+        quote = {'code': '601138', 'name': '工业富联', 'price': 164,
+                 'prev_close': 163, 'pct': 0.61, 'high': 165, 'low': 160,
+                 'amount': 5000000000, 'source': 'tdx_local',
+                 'source_name': '通达信 TQ-Local'}
+        with patch.object(server, 'quote_with_fallback', return_value=quote), \
+                patch.object(server, 'kline_with_fallback', return_value={
+                    'rows': stock_rows, 'source': 'tdx_local',
+                    'source_name': '通达信 TQ-Local'}), \
+                patch.object(server, 'sh_index_kline', return_value={
+                    'rows': index_rows, 'source': 'em'}):
+            results = server.collect_research_workflow_sources(item)
+
+        evidence = results[0]['evidence'][0]
+        self.assertEqual(results[0]['status'], 'ok')
+        self.assertEqual(len(evidence['history']), 65)
+        self.assertEqual(evidence['historyMetrics']['observations'], 65)
+        self.assertEqual(evidence['historyMetrics']['volumeCoverage'], 1.0)
+        self.assertIn('relativeStrength', evidence['historyMetrics'])
+        self.assertEqual(len(evidence['historyMetrics']['relativeStrength']['series']), 65)
+        updated, run = record_run(item, results, NOW)
+        card = run['resultCard']
+        self.assertEqual(card['readiness']['status'], 'review_ready')
+        self.assertFalse(any('缺少连续 K 线' in row for row in card['limitations']))
+        self.assertIn('连续日 K 65 条', card['keyFacts'][0]['detail'])
+        self.assertIn('相对上证指数', card['keyFacts'][0]['detail'])
+        self.assertEqual(updated['runs'][-1]['id'], run['id'])
+
+    def test_timing_workflow_keeps_quote_but_marks_failed_history_as_degraded(self):
+        item = {
+            'id': 'workflow:history-failed', 'title': '工业富联趋势研究',
+            'question': '工业富联趋势和支撑位',
+            'target': {'type': 'stock', 'code': '601138', 'name': '工业富联'},
+            'sources': ['market_quote'], 'outputs': ['dashboard_card'],
+        }
+        quote = {'code': '601138', 'name': '工业富联', 'price': 62,
+                 'prev_close': 61, 'source': 'em'}
+        with patch.object(server, 'quote_with_fallback', return_value=quote), \
+                patch.object(server, 'kline_with_fallback', side_effect=RuntimeError('all down')):
+            results = server.collect_research_workflow_sources(item)
+        self.assertEqual(results[0]['status'], 'degraded')
+        self.assertIn('连续 K 线读取失败', results[0]['error'])
+        self.assertEqual(results[0]['evidence'][0]['price'], 62)
+
     def test_snapshot_upgrades_legacy_result_card_without_rewriting_history(self):
         preview = preview_workflow(draft(reminderEnabled=False), now=NOW)
         item = create_workflow(

@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 涨停梯队页 */
 
-import { api } from '../api.js?v=1.42.3';
+import { api } from '../api.js?v=1.42.5';
 import { hbarChart } from '../charts.js?v=1.42.3';
 import { esc, fmtSeal, fmtPrice, fmtBig, fmtPct, pctClass } from '../util.js?v=1.42.3';
 

@@ -191,6 +191,27 @@ def build_result_card(item, run):
                             detail += '，当日涨跌幅 %s' % _text(pct, 30)
                     if fact.get('low') is not None and fact.get('high') is not None:
                         detail += '，日内 %s–%s' % (fact.get('low'), fact.get('high'))
+                    metrics = (fact.get('historyMetrics')
+                               if isinstance(fact.get('historyMetrics'), dict) else {})
+                    observations = int(metrics.get('observations') or 0)
+                    if observations >= 10:
+                        detail += '；连续日 K %d 条（%s–%s）' % (
+                            observations, _text(metrics.get('startDate'), 20) or '--',
+                            _text(metrics.get('endDate'), 20) or '--')
+                        if metrics.get('returnPct') is not None:
+                            detail += '，区间涨跌 %+.2f%%' % float(metrics.get('returnPct'))
+                        if metrics.get('rangeLow') is not None and metrics.get('rangeHigh') is not None:
+                            detail += '，区间 %s–%s' % (
+                                metrics.get('rangeLow'), metrics.get('rangeHigh'))
+                        if metrics.get('volumeCoverage') is not None:
+                            detail += '，成交量覆盖 %.0f%%' % (
+                                float(metrics.get('volumeCoverage')) * 100)
+                        relative = (metrics.get('relativeStrength')
+                                    if isinstance(metrics.get('relativeStrength'), dict) else {})
+                        if relative.get('excessReturnPct') is not None:
+                            detail += '，相对%s %+.2f 个百分点' % (
+                                _text(relative.get('benchmarkName'), 40) or '基准',
+                                float(relative.get('excessReturnPct')))
                     highlights.append({
                         'kind': 'market', 'sourceId': source_id, 'evidenceId': evidence_id,
                         'title': '%s行情快照' % (_text(fact.get('name'), 100) or target.get('name') or target.get('code') or '标的'),

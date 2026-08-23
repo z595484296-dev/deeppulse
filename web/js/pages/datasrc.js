@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 数据源页 */
 
-import { api } from '../api.js?v=1.42.3';
+import { api } from '../api.js?v=1.42.5';
 import { esc, toast, downloadText } from '../util.js?v=1.42.3';
 import { state } from '../store.js?v=1.42.3';
 

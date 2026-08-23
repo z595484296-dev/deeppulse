@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 应用主控：路由 / 轮询 / 顶栏 / 状态栏 */
 
-import { api } from './api.js?v=1.42.3';
+import { api } from './api.js?v=1.42.5';
 import { state, marketState, bus, emit, loadAlerts, markTriggered, syncProfile } from './store.js?v=1.42.3';
 import { esc, fmtPct, fmtPrice, pctClass, tradingState, toast } from './util.js?v=1.42.3';
 
