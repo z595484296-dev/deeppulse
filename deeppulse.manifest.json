@@ -1,7 +1,7 @@
 {
   "name": "DeepPulse",
-  "version": "1.42.3",
-  "minimumDesktopVersion": "1.42.3",
+  "version": "1.42.4",
+  "minimumDesktopVersion": "1.42.4",
   "capabilities": [
     "deepseek-harness-bridge-v2",
     "deepseek-harness-bridge-v3",

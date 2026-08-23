@@ -709,7 +709,7 @@ internal sealed class HarnessForm : Form
                 || !capabilities.TryGetProperty("research_result_cards", out var researchResultCards)
                 || researchResultCards.ValueKind != JsonValueKind.Number
                 || !researchResultCards.TryGetInt32(out var researchResultCardsVersion)
-                || researchResultCardsVersion != 1
+                || researchResultCardsVersion < 1
                 || !capabilities.TryGetProperty("research_template_parameters", out var researchTemplateParameters)
                 || researchTemplateParameters.ValueKind != JsonValueKind.Number
                 || !researchTemplateParameters.TryGetInt32(out var researchTemplateParametersVersion)
@@ -858,7 +858,7 @@ internal sealed class HarnessForm : Form
             ?? throw new InvalidOperationException("WebView2 初始化完成后未提供浏览器核心。");
         if (activeDeepPulseBaseUri is null)
         {
-            throw new InvalidOperationException("未找到兼容的深脉 1.42.3+ 数据服务。");
+            throw new InvalidOperationException("未找到兼容的深脉 1.42.4+ 数据服务。");
         }
         if (deepPulseBootstrapScriptId is not null)
         {
