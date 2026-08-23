@@ -4,7 +4,7 @@
    配置 DeepSeek API Key（data/config.json）后自动升级为云端大脑。
    ============================================================ */
 
-import { api } from './api.js?v=1.42.5';
+import { api } from './api.js?v=1.42.6';
 import { applyServerWatchlist, loadWatch, persistChatHistory, state, bus } from './store.js?v=1.42.3';
 import {
   classifyMessageFreshness, historyForCurrentMarket, marketSensitiveQuestion, marketSnapshotFromState,

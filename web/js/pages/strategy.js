@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 策略页（情绪周期策略引擎 · 复盘与日记） */
 
-import { api } from '../api.js?v=1.42.5';
+import { api } from '../api.js?v=1.42.6';
 import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.3';
 import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.3';
 import { EMBEDDED, generateWithDeepSeek } from '../bridge.js?v=1.42.3';
@@ -664,7 +664,35 @@ export function init(container) {
       return;
     }
     if (action === 'ask') {
-      document.dispatchEvent(new CustomEvent('ask-research-workflow', { detail: { workflow } }));
+      if (researchWorkflowData?.aiDutyProvider?.ready !== true) {
+        document.dispatchEvent(new CustomEvent('ai-provider-open', { detail: { trigger: button } }));
+        toast('请先连接并验证 DeepSeek API；保存连接不会自动开启 AI 值班', 'err', 6000);
+        return;
+      }
+      button.disabled = true;
+      const oldText = button.textContent;
+      button.textContent = 'DeepSeek 正在研判…';
+      try {
+        const requestId = globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+        const result = await api.mutateResearchWorkflow('ai_answer', { workflowId: workflow.id, requestId });
+        researchWorkflowData = result.workflows;
+        state.researchWorkflows = researchWorkflowData;
+        renderResearchWorkflows(container);
+        bus.dispatchEvent(new CustomEvent('research-workflows', { detail: researchWorkflowData }));
+        if (result.job?.status !== 'completed_draft') {
+          toast(result.job?.errorCode === 'invalid_output' ? 'DeepSeek 返回结构不完整，请重新生成' : 'DeepSeek 本次研判失败，请检查连接后重试', 'err', 7000);
+          return;
+        }
+        requestAnimationFrame(() => {
+          const draft = container.querySelector(`[data-ai-job-id="${CSS.escape(result.job.id)}"]`);
+          draft?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
+        });
+        toast('AI 研判已生成在本卡中；请核对证据后再采用', 'ok', 6000);
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = oldText;
+        toast(error.message || 'AI 研判生成失败', 'err', 7000);
+      }
       return;
     }
     if (action === 'evidence') {
@@ -1524,6 +1552,10 @@ function renderResearchWorkflows(container) {
     const latest = (item.runs || []).slice(-1)[0];
     const card = item.latestRun?.resultCard || latest?.resultCard;
     const results = latest?.results || [];
+    const aiDrafts = item.aiDrafts || [];
+    const latestManualAnswer = [...aiDrafts].reverse().find(row => row.trigger === 'manual_answer' && row.runId === latest?.id);
+    const latestAnswerJob = [...(item.aiAnswerJobs || [])].reverse()[0];
+    const answerButtonLabel = latestManualAnswer ? '重新生成 AI 研判' : '生成 AI 研判';
     const sourceTags = (item.sources || []).map(id => `<span>${esc(sources[id]?.label || id)}</span>`).join('');
     const runRows = results.map(row => `<li data-status="${esc(row.status)}"><b>${esc(sources[row.sourceId]?.label || row.sourceId)}</b><span>${esc(row.summary || row.error || '无摘要')}</span><em>${esc(row.upstream || row.status)}</em></li>`).join('');
     const cardSummary = card?.summary || {};
@@ -1539,7 +1571,8 @@ function renderResearchWorkflows(container) {
       ${keyFacts.length ? `<section class="workflow-key-facts"><h4>本次确认到的事实与线索</h4><ol>${keyFacts.map(row => `<li data-kind="${esc(row.kind || 'fact')}"><div><b>${esc(row.title)}</b><span>${esc(row.detail || '')}</span></div><small>${esc(sources[row.sourceId]?.label || row.sourceId)}${row.asOf ? ` · ${esc(formatHypothesisTime(row.asOf))}` : ''}${row.kind === 'context' ? ' · 背景线索，非因果证据' : ''}${row.url ? ` · <a href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">查看原文</a>` : ''}</small></li>`).join('')}</ol></section>` : '<div class="workflow-result-empty">本次没有形成可展示的事实摘要。</div>'}
       ${(card.limitations || []).length ? `<section class="workflow-result-limitations"><h4>为什么现在还不能直接下结论</h4><ul>${card.limitations.map(row => `<li>${esc(row)}</li>`).join('')}</ul></section>` : ''}
       ${(card.nextChecks || []).length ? `<section class="workflow-next-checks"><h4>下一步最值得补什么</h4><ol>${card.nextChecks.map(row => `<li>${esc(row)}</li>`).join('')}</ol></section>` : ''}
-      <div class="workflow-result-actions"><button class="btn sm" data-wf-action="evidence" data-wf-id="${esc(item.id)}">查看完整证据</button><button class="btn sm primary" data-wf-action="ask" data-wf-id="${esc(item.id)}">让 DeepSeek 综合研判</button></div>
+      ${latestAnswerJob?.status === 'failed_provider' ? `<div class="workflow-lineage-warn"><b>最近一次 AI 研判未完成</b><span>${latestAnswerJob.errorCode === 'invalid_output' ? '返回结构不完整，可重新生成' : '提供方调用失败，请检查连接后重试'}</span></div>` : ''}
+      <div class="workflow-result-actions"><button class="btn sm" data-wf-action="evidence" data-wf-id="${esc(item.id)}">查看完整证据</button><button class="btn sm primary" data-wf-action="ask" data-wf-id="${esc(item.id)}">${answerButtonLabel}</button></div>
       <details class="workflow-source-health"><summary>数据采集与来源健康度</summary>
       <div class="workflow-result-metrics">
         <span><b>${Number(cardSummary.gapCount || 0)}</b>缺口</span>
@@ -1624,7 +1657,6 @@ function renderResearchWorkflows(container) {
       ${jobReceipts}
       <div class="workflow-watch-actions">${dutyActions}</div>
     </section>` : '';
-    const aiDrafts = item.aiDrafts || [];
     const aiDraftCards = aiDrafts.map(job => {
       const output = job.output || {};
       if (job.status === 'dismissed') return `<article class="workflow-ai-draft dismissed" data-ai-job-id="${esc(job.id)}"><div class="workflow-ai-draft-head"><div><span class="badge gray">已不采用</span><b>AI 研判草稿</b></div><span>${esc(formatHypothesisTime(job.dismissedAt))}</span></div><button class="btn sm ghost" data-wf-action="ai_draft_restore" data-wf-id="${esc(item.id)}" data-job-id="${esc(job.id)}">撤销不采用</button></article>`;
@@ -1633,14 +1665,17 @@ function renderResearchWorkflows(container) {
       const reviewLabels = { pending_review: '待核验', evidence_opened: '已打开证据，尚未确认', verified: '已人工核验', staged: '已填入未保存复盘草稿' };
       const usage = job.usage || {};
       return `<article class="workflow-ai-draft" data-status="unverified_draft" data-ai-job-id="${esc(job.id)}">
-        <div class="workflow-ai-draft-head"><div><span class="badge violet">AI 研判草稿</span><b>${job.trigger === 'manual_test' ? '连接与格式测试草稿' : '新增官方披露研判草稿'}</b></div><span>${verified ? '已人工核验 · 仍不计入证据' : '未核验 · 不计入证据'}</span></div>
-        <div class="workflow-ai-draft-guard" role="note">以下内容由 DeepSeek 基于冻结公告片段生成，是待人工核验的草稿，不是市场事实、研究结论或投资建议。</div>
+        <div class="workflow-ai-draft-head"><div><span class="badge violet">AI 研判草稿</span><b>${job.trigger === 'manual_answer' ? '本次研究综合研判' : job.trigger === 'manual_test' ? '连接与格式测试草稿' : '新增官方披露研判草稿'}</b></div><span>${verified ? '已人工核验 · 仍不计入证据' : '未核验 · 不计入证据'}</span></div>
+        <div class="workflow-ai-draft-guard" role="note">以下内容由 DeepSeek 基于本次冻结证据生成，是待人工核验的草稿，不是市场事实、投资建议或交易指令。</div>
         <div class="workflow-ai-draft-meta"><span>${esc(job.model || 'DeepSeek')}</span><span>证据 ${esc(formatHypothesisTime(job.evidenceAsOf))}</span><span>生成 ${esc(formatHypothesisTime(job.finishedAt))}</span><span>${usage.total_tokens ? `${Number(usage.total_tokens)} tokens` : '服务商未返回 token 用量'}</span><b>${esc(reviewLabels[reviewStatus] || reviewStatus)}</b></div>
-        <p>${esc(output.summary || '')}</p>
+        <p><b>直接回答（置信度：${esc({ high: '较高', medium: '中等', low: '较低' }[output.confidence] || '较低')}）</b><br>${esc(output.summary || '')}</p>
         <details><summary>查看事实摘录、推断、缺口与反证</summary>
           <h4>事实摘录（仍需核对原文）</h4><ul>${(output.facts || []).map(row => `<li>${esc(row)}</li>`).join('') || '<li>无</li>'}</ul>
+          <h4>支持依据</h4><ul>${(output.supportingEvidence || []).map(row => `<li>${esc(row)}</li>`).join('') || '<li>模型未单列</li>'}</ul>
+          <h4>反对依据</h4><ul>${(output.counterEvidence || []).map(row => `<li>${esc(row)}</li>`).join('') || '<li>模型未单列</li>'}</ul>
           <h4>AI 推断</h4><ul>${(output.inferences || []).map(row => `<li>${esc(row)}</li>`).join('') || '<li>无</li>'}</ul>
           <h4>待补证与反证</h4><ul>${[...(output.gaps || []), ...(output.falsifiers || [])].map(row => `<li>${esc(row)}</li>`).join('') || '<li>无</li>'}</ul>
+          <h4>下一步核验</h4><ul>${(output.nextChecks || []).map(row => `<li>${esc(row)}</li>`).join('') || '<li>无</li>'}</ul>
           <small>引用：${(output.citations || []).map(esc).join('；') || '模型未返回可验证引用，草稿已降级'}</small>
         </details>
         ${!verified ? `<label class="workflow-ai-verify"><input type="checkbox" data-ai-draft-verify-check><span>我已核对公告原文、发布日期与引用范围</span><button class="btn sm" disabled data-wf-action="ai_draft_verify" data-wf-id="${esc(item.id)}" data-job-id="${esc(job.id)}">确认人工核验</button></label>` : `<div class="workflow-ai-verified">✓ 人工核验于 ${esc(formatHypothesisTime(job.humanVerifiedAt))}</div>`}
@@ -1658,15 +1693,15 @@ function renderResearchWorkflows(container) {
       ${dutyCard}
       <details class="workflow-run" ${item.effectiveStatus === 'review_due' && latest ? 'open' : ''}><summary>${latest ? `最近执行 ${esc(formatHypothesisTime(latest.ranAt))} · 成功 ${Number(latest.summary?.ok || 0)} / ${Number(latest.summary?.selected || 0)}` : '尚未执行来源读取'}</summary>${runRows ? `<ul>${runRows}</ul>` : '<div class="empty compact">执行后会记录各来源的事实摘要、最终上游和失败原因，但不会自动下结论。</div>'}</details>
       ${resultCard}
-      ${comparisonCard}
       ${aiDraftCards}
+      ${comparisonCard}
       ${timelineCard}
       <div class="workflow-item-actions">
         ${canRun ? `<button class="btn sm primary" data-wf-action="run" data-wf-id="${esc(item.id)}">执行一次</button>` : ''}
         ${item.status === 'active' ? `<button class="btn sm" data-wf-action="pause" data-wf-id="${esc(item.id)}">暂停</button>` : ''}
         ${item.status === 'paused' ? `<button class="btn sm" data-wf-action="resume" data-wf-id="${esc(item.id)}">继续</button>` : ''}
         <button class="btn sm" data-wf-action="copy" data-wf-id="${esc(item.id)}">${item.kind === 'template' ? '从模板创建' : '复制为草稿'}</button>
-        <button class="btn sm" data-wf-action="ask" data-wf-id="${esc(item.id)}">让 DeepSeek 解读</button>
+        ${card ? `<button class="btn sm" data-wf-action="ask" data-wf-id="${esc(item.id)}">${answerButtonLabel}</button>` : ''}
         ${card && (item.outputs || []).includes('review_note') ? `<button class="btn sm" data-wf-action="review-draft" data-wf-id="${esc(item.id)}">填入复盘草稿</button>` : ''}
         ${['active', 'paused'].includes(item.status) ? `<button class="btn sm ghost" data-wf-action="complete" data-wf-id="${esc(item.id)}">标记完成</button>` : ''}
         <button class="btn sm ghost danger" data-wf-action="delete" data-wf-id="${esc(item.id)}">删除</button>

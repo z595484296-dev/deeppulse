@@ -212,7 +212,7 @@ UA_HEADERS = {
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'  # 东财公开 token
 TDX_ENABLED = os.environ.get('DEEPPULSE_TDX_ENABLED', '1').strip().lower() not in ('0', 'false', 'off')
 TDX_HOST = '127.0.0.1:17709'
-VERSION = '1.42.5'
+VERSION = '1.42.6'
 
 _desktop_heartbeat_lock = threading.Lock()
 _desktop_heartbeat = {
@@ -1592,6 +1592,7 @@ def _ai_provider_probe(candidate_value, timeout=35):
                 'Use summary="format ok" and cite only SYNTHETIC-001.')},
         ],
         'temperature': 0, 'stream': False, 'max_tokens': 220,
+        'thinking': {'type': 'disabled'},
         'response_format': {'type': 'json_object'},
     }
     request = urllib.request.Request(
@@ -1860,6 +1861,10 @@ def ai_research_llm(messages, max_tokens=1000):
         'model': model, 'messages': list(messages or [])[-4:],
         'temperature': 0.2, 'stream': False,
         'max_tokens': max(400, min(2400, int(max_tokens or 1000))),
+        # Structured research drafts need a bounded final answer. DeepSeek V4
+        # defaults to thinking mode, which can consume the whole output budget
+        # before emitting content, so this explicit user-facing path disables it.
+        'thinking': {'type': 'disabled'},
         'response_format': {'type': 'json_object'},
     }
     req = urllib.request.Request(
@@ -5012,6 +5017,10 @@ def research_workflows_status(current=None):
             item['aiDuty'] = {'effectiveStatus': 'off'}
         item['aiDrafts'] = [row for row in workflow_jobs
                             if row.get('status') in {'completed_draft', 'dismissed'}][-6:]
+        item['aiAnswerJobs'] = [{key: row.get(key) for key in (
+            'id', 'status', 'createdAt', 'startedAt', 'finishedAt', 'errorCode',
+            'trigger', 'evidenceAsOf', 'model', 'usage', 'reviewStatus')}
+            for row in workflow_jobs if row.get('trigger') == 'manual_answer'][-3:]
         item['aiDutyJobs'] = [{key: row.get(key) for key in (
             'id', 'status', 'createdAt', 'startedAt', 'finishedAt', 'errorCode',
             'trigger', 'triggerKinds', 'evidenceAsOf', 'model', 'usage', 'attempts', 'reviewStatus')}
@@ -5024,7 +5033,8 @@ def research_workflows_status(current=None):
         duty_counts['queued'] += sum(row.get('status') in {'queued', 'running'} for row in workflow_jobs)
     counted_states = {'queued', 'running', 'completed_draft', 'failed_provider',
                       'interrupted', 'discarded_after_revocation', 'dismissed'}
-    today_jobs = [row for row in jobs if str(row.get('createdAt') or '')[:10] == duty_counts['date']
+    today_jobs = [row for row in jobs if row.get('trigger') != 'manual_answer'
+                  and str(row.get('createdAt') or '')[:10] == duty_counts['date']
                   and row.get('status') in counted_states]
     duty_counts['usedToday'] = len(today_jobs)
     duty_counts['tokensToday'] = sum(int((row.get('usage') or {}).get('total_tokens') or 0)
@@ -5526,6 +5536,148 @@ def _filter_ai_research_citations(draft, job):
     return value
 
 
+def _manual_ai_research_job(workflow, run, current_time, request_id=''):
+    """Build a bounded one-shot job from the latest server-side frozen run."""
+    frozen = []
+    for result in (run or {}).get('results') or []:
+        if not isinstance(result, dict):
+            continue
+        refs = []
+        for evidence in (result.get('evidence') or [])[:12]:
+            if not isinstance(evidence, dict):
+                continue
+            ref = {}
+            for name, limit in (('id', 180), ('title', 500), ('date', 80),
+                                ('publishedAt', 80), ('asOf', 80), ('source', 180),
+                                ('summary', 800), ('detail', 1000), ('url', 500)):
+                if evidence.get(name) is not None:
+                    ref[name] = str(evidence.get(name) or '')[:limit]
+            refs.append(ref)
+        frozen.append({
+            'sourceId': str(result.get('sourceId') or '')[:120],
+            'status': str(result.get('status') or '')[:40],
+            'upstream': str(result.get('upstream') or '')[:180],
+            'summary': str(result.get('summary') or '')[:1000],
+            'evidence': refs,
+        })
+    # The result card contains deterministic calculations derived from the same
+    # frozen run (for example 90-day range, volume coverage and relative
+    # strength). Attach them back to their original source so the model does not
+    # incorrectly report already-computed evidence as missing.
+    result_card = (run or {}).get('resultCard') if isinstance((run or {}).get('resultCard'), dict) else {}
+    for fact in result_card.get('keyFacts') or []:
+        if not isinstance(fact, dict):
+            continue
+        source_id = str(fact.get('sourceId') or '')[:120]
+        target_source = next((row for row in frozen if row.get('sourceId') == source_id), None)
+        if not target_source or len(target_source['evidence']) >= 16:
+            continue
+        evidence_id = str(fact.get('evidenceId') or ('result-fact:' + source_id))[:180]
+        if any(str(row.get('id') or '') == evidence_id for row in target_source['evidence']):
+            continue
+        target_source['evidence'].append({
+            'id': evidence_id,
+            'title': str(fact.get('title') or '研究结果事实')[:500],
+            'summary': str(fact.get('detail') or '')[:1200],
+            'asOf': str(fact.get('asOf') or '')[:80],
+            'url': str(fact.get('url') or '')[:500],
+            'derivedBy': 'DeepPulse deterministic result card',
+        })
+    token = re.sub(r'[^a-zA-Z0-9_-]', '', str(request_id or ''))[:48] or secrets.token_hex(12)
+    job_id = 'ai-job:manual:' + hashlib.sha256(
+        ('%s|%s|%s' % (workflow.get('id'), run.get('id'), token)).encode('utf-8')).hexdigest()[:24]
+    return {
+        'id': job_id, 'idempotencyKey': job_id, 'modelVersion': AI_RESEARCH_DUTY_MODEL_VERSION,
+        'workflowId': str(workflow.get('id') or ''), 'delegationId': None,
+        'trigger': 'manual_answer', 'triggerKinds': ['explicit_user_request'],
+        'promptVersion': 'research-answer-v1', 'maxTokens': 1400,
+        'runId': str(run.get('id') or ''),
+        'evidenceAsOf': str(run.get('ranAt') or current_time.isoformat(timespec='seconds')),
+        'sourceEvidenceIds': [row.get('sourceId') for row in frozen if row.get('sourceId')],
+        'frozenEvidence': frozen, 'question': str(workflow.get('question') or '')[:1200],
+        'target': dict(workflow.get('target') or {}),
+        'createdAt': current_time.isoformat(timespec='seconds'),
+        'startedAt': current_time.isoformat(timespec='seconds'),
+        'status': 'running', 'attempts': 1, 'delivery': 'inline_only',
+        'explicitUserRequest': True, 'notEvidence': True,
+        'automaticConclusion': False, 'automaticTradingAction': False,
+    }
+
+
+def generate_workflow_ai_answer(workflow_id, request_id='', provider=None, now=None):
+    """Generate and persist one explicit inline answer without enabling background duty."""
+    if not all((build_ai_research_messages, parse_ai_research_draft)):
+        raise ValueError('AI 研判模块当前不可用')
+    current_time = now if isinstance(now, datetime) else now_bj()
+    provider_state = ai_research_provider_status(load_config()) if ai_research_provider_status else {'ready': False}
+    if not provider_state.get('ready'):
+        raise ValueError(str(provider_state.get('reason') or '请先连接并验证 DeepSeek API'))
+    existing_job = None
+    with _profile_lock:
+        current = _read_profile_unlocked()
+        workflows = [row for row in (current['data'].get('research_workflows') or [])
+                     if isinstance(row, dict)]
+        workflow = next((row for row in workflows
+                         if str(row.get('id') or '') == str(workflow_id or '')), None)
+        if not workflow or not (workflow.get('runs') or []):
+            raise ValueError('请先执行一次研究流程，形成可冻结的事实底稿')
+        run = (workflow.get('runs') or [])[-1]
+        job = _manual_ai_research_job(workflow, run, current_time, request_id)
+        jobs = [dict(row) for row in (current['data'].get('ai_research_jobs') or [])
+                if isinstance(row, dict) and row.get('id')]
+        existing = next((row for row in jobs if row.get('id') == job['id']), None)
+        if existing:
+            existing_job = existing
+        else:
+            if any(row.get('workflowId') == workflow.get('id') and row.get('trigger') == 'manual_answer'
+                   and row.get('status') == 'running' for row in jobs):
+                raise ValueError('这条研究流程已有一份 AI 研判正在生成')
+            jobs.append(job)
+            current['data']['ai_research_jobs'] = jobs[-PROFILE_LIST_LIMITS['ai_research_jobs']:]
+            _write_profile_unlocked(current)
+    if existing_job:
+        return {'job': existing_job, 'workflows': research_workflows_status()}
+
+    response = None
+    draft = None
+    error_code = None
+    try:
+        response = (provider or ai_research_llm)(build_ai_research_messages(job), job['maxTokens'])
+        draft = _filter_ai_research_citations(parse_ai_research_draft(response.get('content')), job)
+    except (ValueError, json.JSONDecodeError):
+        error_code = 'invalid_output'
+    except Exception:
+        error_code = 'provider_failed'
+
+    with _profile_lock:
+        current = _read_profile_unlocked()
+        data = current['data']
+        jobs = [dict(row) for row in (data.get('ai_research_jobs') or []) if isinstance(row, dict)]
+        index = next((i for i, row in enumerate(jobs) if row.get('id') == job['id']), -1)
+        if index < 0:
+            raise ValueError('研究流程已变化，本次 AI 返回未保存')
+        live_workflow = next((row for row in (data.get('research_workflows') or [])
+                             if isinstance(row, dict) and row.get('id') == workflow.get('id')), None)
+        saved_job = jobs[index]
+        saved_job['finishedAt'] = current_time.isoformat(timespec='seconds')
+        if not live_workflow or not any(row.get('id') == run.get('id') for row in live_workflow.get('runs') or []):
+            saved_job.update(status='discarded_after_revocation', errorCode='workflow_changed')
+            saved_job.pop('output', None)
+        elif error_code:
+            saved_job.update(status='failed_provider', errorCode=error_code)
+        else:
+            saved_job.update(status='completed_draft', errorCode=None,
+                             model=str(response.get('model') or '')[:120],
+                             usage=response.get('usage') or {}, output=draft,
+                             reviewStatus='pending_review', notEvidence=True,
+                             automaticConclusion=False, automaticCompletion=False,
+                             automaticTradingAction=False)
+        jobs[index] = saved_job
+        data['ai_research_jobs'] = jobs[-PROFILE_LIST_LIMITS['ai_research_jobs']:]
+        saved = _write_profile_unlocked(current)
+    return {'job': saved_job, 'workflows': research_workflows_status(saved)}
+
+
 def process_ai_research_jobs_once(now=None, provider=None):
     """Claim under lock, call provider without lock, then conditionally commit."""
     if not all((ai_research_delegation_state, build_ai_research_messages, parse_ai_research_draft)):
@@ -5821,6 +5973,9 @@ def mutate_research_workflow(action, payload=None):
     workflow_id = str(body.get('workflowId') or '').strip()[:180]
     if not workflow_id:
         raise ValueError('研究流程 ID 是必需的')
+    if clean_action == 'ai_answer':
+        return generate_workflow_ai_answer(
+            workflow_id, str(body.get('requestId') or '')[:64])
     if clean_action in {'delete_preview', 'delete_confirm'}:
         def build_delete_preview(profile):
             data = profile.get('data') if isinstance(profile.get('data'), dict) else {}
@@ -8402,7 +8557,7 @@ def build_diagnostics_archive(report=None):
 # ---------------------------------------------------------------- HTTP 服务
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'DeepPulse/1.42.5'
+    server_version = 'DeepPulse/1.42.6'
     protocol_version = 'HTTP/1.1'
 
     # ---- 基础
@@ -8580,6 +8735,7 @@ class Handler(BaseHTTPRequestHandler):
                            'research_run_comparison': 1,
                            'research_workflow_lineage': 1,
                            'research_evidence_timeline': 1,
+                           'research_inline_ai_answer': 1,
                             'research_watch': 1,
                                       'ai_research_duty': 1,
                                       'ai_research_job_receipts': 1,

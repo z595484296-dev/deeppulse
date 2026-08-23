@@ -105,6 +105,7 @@ class FakeDeepSeekHandler(BaseHTTPRequestHandler):
         length = int(self.headers.get('Content-Length') or 0)
         payload = json.loads(self.rfile.read(length).decode('utf-8'))
         assert payload.get('response_format') == {'type': 'json_object'}
+        assert payload.get('thinking') == {'type': 'disabled'}
         content = json.dumps({
             'summary': '公告集合出现新增项，需要核对原文与既有判断的关系。',
             'facts': ['冻结证据中出现公告 B。'],
@@ -125,6 +126,62 @@ class AiResearchDutyServerTests(unittest.TestCase):
     def setUp(self):
         FakeDeepSeekHandler.authorization = ''
         FakeDeepSeekHandler.requests = 0
+
+    def test_explicit_inline_answer_needs_no_watch_delegation_and_is_idempotent(self):
+        with tempfile.TemporaryDirectory() as folder, \
+             patch.object(server, 'PROFILE_FILE', os.path.join(folder, 'profile.json')), \
+             patch.object(server, 'CONFIG_FILE', os.path.join(folder, 'config.json')), \
+             patch.object(server, 'now_bj', return_value=NOW):
+            with open(server.CONFIG_FILE, 'w', encoding='utf-8') as handle:
+                json.dump(verified_provider_config(), handle)
+            workflow = watched_with_baseline()
+            workflow.pop('watch', None)
+            workflow['runs'][-1]['resultCard']['keyFacts'].append({
+                'kind': 'market', 'sourceId': 'official_disclosures',
+                'evidenceId': 'derived-range', 'title': '量价区间',
+                'detail': '连续日 K 90 条，成交量覆盖 100%。',
+                'asOf': '2026-08-23T15:00:00+08:00',
+            })
+            server.save_profile({'research_workflows': [workflow]})
+            calls = []
+
+            def provider(messages, max_tokens):
+                calls.append((messages, max_tokens))
+                return {
+                    'content': json.dumps({
+                        'summary': '现有证据只支持继续观察公告影响，不能直接形成交易动作。',
+                        'confidence': 'medium',
+                        'facts': ['公告 A 已进入冻结证据。'],
+                        'supportingEvidence': ['官方披露可追溯。'],
+                        'counterEvidence': ['尚无量价确认。'],
+                        'inferences': ['公告可能改变后续核验方向。'],
+                        'gaps': ['缺少公告后的量价验证。'],
+                        'falsifiers': ['公告内容与研究问题无关。'],
+                        'nextChecks': ['核对公告原文与后续成交量。'],
+                        'citations': ['official_disclosures / a'],
+                    }, ensure_ascii=False),
+                    'model': 'fake-deepseek',
+                    'usage': {'total_tokens': 321},
+                }
+
+            first = server.generate_workflow_ai_answer(
+                workflow['id'], 'same-request', provider=provider, now=NOW)
+            second = server.generate_workflow_ai_answer(
+                workflow['id'], 'same-request', provider=provider, now=NOW)
+            snapshot = second['workflows']
+            stored = server.load_profile()['data']['ai_research_jobs'][0]
+
+        self.assertEqual(len(calls), 1)
+        self.assertIn('连续日 K 90 条，成交量覆盖 100%', calls[0][0][1]['content'])
+        self.assertEqual(first['job']['status'], 'completed_draft')
+        self.assertEqual(second['job']['id'], first['job']['id'])
+        self.assertEqual(stored['trigger'], 'manual_answer')
+        self.assertTrue(stored['explicitUserRequest'])
+        self.assertTrue(stored['notEvidence'])
+        self.assertEqual(stored['output']['confidence'], 'medium')
+        self.assertEqual(stored['output']['nextChecks'], ['核对公告原文与后续成交量。'])
+        self.assertEqual(snapshot['aiDutySummary']['usedToday'], 0)
+        self.assertEqual(snapshot['items'][0]['aiAnswerJobs'][0]['status'], 'completed_draft')
 
     def test_real_loopback_http_path_queues_and_commits_unverified_draft(self):
         httpd = ThreadingHTTPServer(('127.0.0.1', 0), FakeDeepSeekHandler)

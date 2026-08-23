@@ -4,7 +4,11 @@
 > 一台放在桌面上的金融工作台：以 A 股**情绪周期分析**为核心，
 > 把涨停、连板、炸板、溢价、宽度、量能与资金流，压缩成一颗 0-100° 的**情绪温度**。
 
-![version](https://img.shields.io/badge/version-1.42.5-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+![version](https://img.shields.io/badge/version-1.42.6-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+
+### 研究结果即时 AI 研判（v1.42.6）
+
+研究流程形成事实底稿后，可直接在结果卡点击“生成 AI 研判”。DeepSeek 只接收该次服务端冻结的已授权证据，结构化返回直接回答、置信度、支持与反对依据、缺口、反证和下一步核验，并原位保存为未核验草稿。即时研判无需开启后台研究值守或 AI 值班；不会扩大来源、写成事实、触发交易或占用后台值班额度。
 
 ### 连续量价研究（v1.42.5）
 

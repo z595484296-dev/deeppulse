@@ -1,7 +1,7 @@
 {
   "name": "DeepPulse",
-  "version": "1.42.5",
-  "minimumDesktopVersion": "1.42.5",
+  "version": "1.42.6",
+  "minimumDesktopVersion": "1.42.6",
   "capabilities": [
     "deepseek-harness-bridge-v2",
     "deepseek-harness-bridge-v3",
@@ -75,6 +75,7 @@
     "research-run-comparison-v1",
     "research-workflow-lineage-v1",
     "research-evidence-timeline-v1",
+    "research-inline-ai-answer-v1",
     "research-watch-v1",
     "ai-research-duty-v1",
     "ai-research-job-receipts-v1",

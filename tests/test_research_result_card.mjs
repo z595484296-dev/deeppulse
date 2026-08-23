@@ -11,7 +11,10 @@ test('research result leads with an answer and readable evidence instead of coun
   assert.match(strategy, /为什么现在还不能直接下结论/);
   assert.match(strategy, /下一步最值得补什么/);
   assert.match(strategy, /data-wf-action="evidence"/);
-  assert.match(strategy, /让 DeepSeek 综合研判/);
+  assert.match(strategy, /生成 AI 研判/);
+  assert.match(strategy, /mutateResearchWorkflow\('ai_answer'/);
+  assert.match(strategy, /本次研究综合研判/);
+  assert.match(strategy, /直接回答（置信度/);
   assert.match(strategy, /数据采集与来源健康度/);
 });
 

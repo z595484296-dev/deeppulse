@@ -288,11 +288,15 @@ def build_messages(job):
     evidence = json.dumps(job.get('frozenEvidence') or [], ensure_ascii=False,
                           sort_keys=True, separators=(',', ':'))
     system = (
-        '你是 DeepPulse 的研究草稿整理器。只使用给定冻结证据，输出严格 JSON 对象，字段为 '
-        'summary,facts,inferences,gaps,falsifiers,citations；summary 是字符串，其余字段都是字符串数组。事实必须能由 citations 中的 '
-        'sourceId 支持；推断必须使用保留语气。不要给出买卖、仓位、收益承诺或自动行动。'
+        '你是 DeepPulse 的研究研判助手。只能使用给定的冻结证据回答原研究问题，'
+        '不得补写未提供的事实。输出一个严格 JSON 对象，字段为 summary,confidence,'
+        'facts,supportingEvidence,counterEvidence,inferences,gaps,falsifiers,nextChecks,citations。'
+        'summary 是对原问题的直接回答；confidence 只能是 low、medium 或 high；其余字段都是字符串数组。'
+        '事实必须能由 citations 中的 sourceId 或 evidence id 支持；推断必须使用保留语气。'
+        '若问题涉及买卖点，只能给出可观察条件、失效条件和待核验事项，不得给出买卖指令、仓位、'
+        '收益承诺或自动行动。'
     )
-    user = ('研究对象：%s\n原问题：%s\n证据时点：%s\n本次冻结证据：%s' % (
+    user = ('研究对象：%s\n原研究问题：%s\n证据时点：%s\n本次冻结证据：%s' % (
         json.dumps(job.get('target') or {}, ensure_ascii=False), job.get('question') or '',
         job.get('evidenceAsOf') or '', evidence))
     return [{'role': 'system', 'content': system}, {'role': 'user', 'content': user}]
@@ -313,11 +317,17 @@ def parse_draft(content):
     if not summary:
         raise ValueError('AI 草稿缺少结构字段：summary')
     keys = ('facts', 'inferences', 'gaps', 'falsifiers', 'citations')
-    draft = {'summary': summary}
+    confidence = str(value.get('confidence') or 'low').strip().lower()
+    draft = {'summary': summary,
+             'confidence': confidence if confidence in {'low', 'medium', 'high'} else 'low'}
     for key in keys:
         rows = value.get(key)
         if not isinstance(rows, list):
             raise ValueError('AI 草稿缺少结构字段：' + key)
         limit = 12 if key == 'citations' else 6
         draft[key] = [str(row)[:300] for row in rows[:limit] if str(row).strip()]
+    for key in ('supportingEvidence', 'counterEvidence', 'nextChecks'):
+        rows = value.get(key)
+        draft[key] = ([str(row)[:300] for row in rows[:6] if str(row).strip()]
+                      if isinstance(rows, list) else [])
     return draft
