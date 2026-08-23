@@ -1,9 +1,9 @@
 /* 深脉 DeepPulse — 情绪周期页 */
 
-import { api } from '../api.js?v=1.42.1';
-import { bus } from '../store.js?v=1.42.1';
-import { tempHistoryChart, ztIdxChart, hbarChart, distChart, intradayChart } from '../charts.js?v=1.42.1';
-import { esc, PHASE_COLORS, fmtPct, pctClass } from '../util.js?v=1.42.1';
+import { api } from '../api.js?v=1.42.2';
+import { bus } from '../store.js?v=1.42.2';
+import { tempHistoryChart, ztIdxChart, hbarChart, distChart, intradayChart } from '../charts.js?v=1.42.2';
+import { esc, PHASE_COLORS, fmtPct, pctClass } from '../util.js?v=1.42.2';
 
 let built = false;
 let bkAt = 0;

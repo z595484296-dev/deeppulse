@@ -415,6 +415,110 @@ class ResearchWorkflowServerTests(unittest.TestCase):
                     'originWorkflowId': 'workflow:missing', 'originKind': 'copy',
                 })
 
+    def test_delete_requires_preview_and_cleans_only_linked_records(self):
+        workflow_preview = preview_workflow(draft(reminderEnabled=False), now=NOW)
+        workflow = create_workflow(
+            workflow_preview,
+            [row['id'] for row in workflow_preview['permissions']] + ['confirm:create'], NOW)
+        workflow, _ = record_run(workflow, [{
+            'sourceId': 'official_disclosures', 'status': 'ok', 'summary': '1 条公告',
+            'upstream': '巨潮资讯', 'evidence': [{'id': 'notice-a', 'title': '公告 A'}],
+        }], NOW)
+        workflow_id = workflow['id']
+        attention_id = 'workflow-due:' + workflow_id
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(server, 'PROFILE_FILE', os.path.join(folder, 'profile.json')), \
+                patch.object(server, 'now_bj', return_value=NOW):
+            with server._profile_lock:
+                server._write_profile_unlocked({
+                    'schema': 1, 'revision': 0, 'updated_at': None,
+                    'data': {
+                        'research_workflows': [workflow, {'id': 'workflow:keep', 'kind': 'template',
+                                                        'title': '保留模板', 'status': 'active'}],
+                        'ai_research_delegations': [
+                            {'id': 'delegation:delete', 'workflowId': workflow_id, 'status': 'active'},
+                            {'id': 'delegation:keep', 'workflowId': 'workflow:keep', 'status': 'active'},
+                        ],
+                        'ai_research_jobs': [
+                            {'id': 'job:delete', 'workflowId': workflow_id, 'status': 'running'},
+                            {'id': 'job:keep', 'workflowId': 'workflow:keep', 'status': 'completed_draft'},
+                        ],
+                        'attention_inbox': [
+                            {'id': attention_id, 'workflowId': workflow_id, 'kind': 'research_workflow_review'},
+                            {'id': 'attention:keep', 'workflowId': 'workflow:keep', 'kind': 'system'},
+                        ],
+                        'attention_feedback': [
+                            {'itemId': attention_id, 'signal': 'done'},
+                            {'itemId': 'attention:keep', 'signal': 'useful'},
+                        ],
+                        'attention_disposition_receipts': [
+                            {'id': 'disposition:delete', 'memberIds': [attention_id],
+                             'target': {'entityId': workflow_id}},
+                            {'id': 'disposition:keep', 'memberIds': ['attention:keep'],
+                             'target': {'entityId': 'workflow:keep'}},
+                        ],
+                        'research_workflow_receipts': [
+                            {'id': 'receipt:delete', 'workflowId': workflow_id},
+                            {'id': 'receipt:keep', 'workflowId': 'workflow:keep'},
+                        ],
+                        'research_suggestions': [{
+                            'id': 'suggestion:delete', 'state': 'accepted',
+                            'workflowId': workflow_id, 'title': '建议',
+                        }],
+                    },
+                })
+            preview = server.mutate_research_workflow('delete_preview', {
+                'workflowId': workflow_id,
+            })['preview']
+            self.assertEqual(preview['runCount'], 1)
+            self.assertEqual(preview['evidenceCount'], 1)
+            self.assertEqual(preview['aiJobCount'], 1)
+            self.assertEqual(preview['activeAiJobCount'], 1)
+            self.assertTrue(preview['irreversible'])
+            with self.assertRaisesRegex(ValueError, '确认永久删除'):
+                server.mutate_research_workflow('delete_confirm', {
+                    'workflowId': workflow_id, 'previewId': preview['previewId'],
+                    'expectedRevision': preview['profileRevision'], 'confirmations': [],
+                })
+            result = server.mutate_research_workflow('delete_confirm', {
+                'workflowId': workflow_id, 'previewId': preview['previewId'],
+                'expectedRevision': preview['profileRevision'],
+                'confirmations': [preview['confirmationId']],
+            })
+            data = server.load_profile()['data']
+        self.assertEqual(result['deleted']['workflowId'], workflow_id)
+        self.assertEqual([row['id'] for row in data['research_workflows']], ['workflow:keep'])
+        for key in ('ai_research_delegations', 'ai_research_jobs',
+                    'attention_inbox', 'research_workflow_receipts'):
+            self.assertEqual(len(data[key]), 1, key)
+            self.assertNotEqual(str(data[key][0].get('workflowId') or ''), workflow_id)
+        self.assertEqual([row['itemId'] for row in data['attention_feedback']], ['attention:keep'])
+        self.assertEqual([row['id'] for row in data['attention_disposition_receipts']],
+                         ['disposition:keep'])
+        self.assertEqual(data['research_suggestions'][0]['state'], 'dismissed')
+        self.assertIsNone(data['research_suggestions'][0]['workflowId'])
+
+    def test_delete_rejects_stale_profile_revision(self):
+        workflow_preview = preview_workflow(draft(reminderEnabled=False), now=NOW)
+        workflow = create_workflow(
+            workflow_preview,
+            [row['id'] for row in workflow_preview['permissions']] + ['confirm:create'], NOW)
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(server, 'PROFILE_FILE', os.path.join(folder, 'profile.json')), \
+                patch.object(server, 'now_bj', return_value=NOW):
+            server.save_profile({'research_workflows': [workflow]})
+            preview = server.mutate_research_workflow('delete_preview', {
+                'workflowId': workflow['id'],
+            })['preview']
+            server.save_profile({'journal': [{'date': '2026-08-21', 'text': '档案发生变化'}]})
+            with self.assertRaisesRegex(ValueError, '用户档案已经变化'):
+                server.mutate_research_workflow('delete_confirm', {
+                    'workflowId': workflow['id'], 'previewId': preview['previewId'],
+                    'expectedRevision': preview['profileRevision'],
+                    'confirmations': [preview['confirmationId']],
+                })
+            self.assertEqual(len(server.load_profile()['data']['research_workflows']), 1)
+
     def test_stale_preview_cannot_be_confirmed(self):
         with patch.object(server, 'research_workflow_environment', return_value={}):
             with self.assertRaisesRegex(ValueError, '重新预览'):

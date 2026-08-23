@@ -4,7 +4,11 @@
 > 一台放在桌面上的金融工作台：以 A 股**情绪周期分析**为核心，
 > 把涨停、连板、炸板、溢价、宽度、量能与资金流，压缩成一颗 0-100° 的**情绪温度**。
 
-![version](https://img.shields.io/badge/version-1.42.1-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+![version](https://img.shields.io/badge/version-1.42.2-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+
+### 研究流程删除（v1.42.2）
+
+研究流程卡现在提供显式删除入口。删除前由服务端生成实时范围预览，展示执行记录、候选证据、AI 草稿和关联提醒数量，并要求再次勾选确认；档案在预览后发生变化时会阻止删除。确认后只清理该流程及其值守、AI 作业、到期回执和精准提醒，其他研究流程、自选与复盘日记不受影响。
 
 ### AI 主动服务控制台（v1.42）
 

@@ -212,7 +212,7 @@ UA_HEADERS = {
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'  # 东财公开 token
 TDX_ENABLED = os.environ.get('DEEPPULSE_TDX_ENABLED', '1').strip().lower() not in ('0', 'false', 'off')
 TDX_HOST = '127.0.0.1:17709'
-VERSION = '1.42.1'
+VERSION = '1.42.2'
 
 _desktop_heartbeat_lock = threading.Lock()
 _desktop_heartbeat = {
@@ -5689,6 +5689,147 @@ def mutate_research_workflow(action, payload=None):
     workflow_id = str(body.get('workflowId') or '').strip()[:180]
     if not workflow_id:
         raise ValueError('研究流程 ID 是必需的')
+    if clean_action in {'delete_preview', 'delete_confirm'}:
+        def build_delete_preview(profile):
+            data = profile.get('data') if isinstance(profile.get('data'), dict) else {}
+            workflows = [row for row in (data.get('research_workflows') or [])
+                         if isinstance(row, dict) and row.get('id')]
+            workflow = next((row for row in workflows
+                             if str(row.get('id') or '') == workflow_id), None)
+            if not workflow:
+                raise ValueError('研究流程不存在，可能已经被删除')
+            attention = [row for row in (data.get('attention_inbox') or [])
+                         if isinstance(row, dict)
+                         and str(row.get('workflowId') or '') == workflow_id]
+            jobs = [row for row in (data.get('ai_research_jobs') or [])
+                    if isinstance(row, dict)
+                    and str(row.get('workflowId') or '') == workflow_id]
+            delegations = [row for row in (data.get('ai_research_delegations') or [])
+                           if isinstance(row, dict)
+                           and str(row.get('workflowId') or '') == workflow_id]
+            runs = [row for row in (workflow.get('runs') or []) if isinstance(row, dict)]
+            evidence_count = sum(
+                len(result.get('evidence') or [])
+                for run in runs for result in (run.get('results') or [])
+                if isinstance(result, dict))
+            active_jobs = sum(1 for row in jobs if row.get('status') in {'queued', 'running'})
+            revision = int(profile.get('revision') or 0)
+            fingerprint_source = {
+                'workflowId': workflow_id,
+                'updatedAt': workflow.get('updatedAt'),
+                'status': workflow.get('status'),
+                'runIds': [str(row.get('id') or '') for row in runs],
+                'jobIds': [str(row.get('id') or '') for row in jobs],
+                'attentionIds': [str(row.get('id') or '') for row in attention],
+                'revision': revision,
+            }
+            preview_id = 'workflow-delete:' + hashlib.sha256(
+                json.dumps(fingerprint_source, ensure_ascii=False, sort_keys=True,
+                           separators=(',', ':')).encode('utf-8')).hexdigest()[:24]
+            kind = 'template' if workflow.get('kind') == 'template' else 'workflow'
+            consequences = [
+                '移除这张%s卡片' % ('模板' if kind == 'template' else '研究流程'),
+            ]
+            if runs:
+                consequences.append('永久删除 %d 次执行记录和其中 %d 条候选证据' % (
+                    len(runs), evidence_count))
+            if jobs:
+                consequences.append('永久删除 %d 份 AI 草稿或调用记录' % len(jobs))
+            if attention:
+                consequences.append('清理 %d 条由该流程产生的提醒' % len(attention))
+            if delegations:
+                consequences.append('撤销该流程的 AI 值班授权')
+            if active_jobs:
+                consequences.append('停止 %d 个排队或运行中的 AI 任务；在途返回不会保存' % active_jobs)
+            return {
+                'modelVersion': 'research-workflow-delete-v1',
+                'previewId': preview_id,
+                'profileRevision': revision,
+                'workflowId': workflow_id,
+                'title': str(workflow.get('title') or '未命名研究流程')[:180],
+                'kind': kind,
+                'status': str(workflow.get('status') or ''),
+                'runCount': len(runs),
+                'evidenceCount': evidence_count,
+                'aiJobCount': len(jobs),
+                'activeAiJobCount': active_jobs,
+                'attentionCount': len(attention),
+                'hasHistory': bool(runs or jobs),
+                'consequences': consequences,
+                'confirmationId': 'confirm:delete-workflow',
+                'irreversible': True,
+                'boundary': '删除不会改变自选、复盘日记或其他研究流程；本操作不可撤销。',
+            }
+
+        profile = load_profile()
+        preview = build_delete_preview(profile)
+        if clean_action == 'delete_preview':
+            return {'preview': preview, 'workflows': research_workflows_status(profile)}
+        if int(body.get('expectedRevision') or -1) != int(profile.get('revision') or 0):
+            raise ValueError('用户档案已经变化，请重新预览删除范围')
+        if str(body.get('previewId') or '') != preview.get('previewId'):
+            raise ValueError('流程内容或关联记录已经变化，请重新预览删除范围')
+        confirmations = {str(row or '').strip() for row in (body.get('confirmations') or [])}
+        if preview['confirmationId'] not in confirmations:
+            raise ValueError('请先确认永久删除范围')
+        with _profile_lock:
+            current = _read_profile_unlocked()
+            if int(body.get('expectedRevision') or -1) != int(current.get('revision') or 0):
+                raise ValueError('用户档案已经变化，请重新预览删除范围')
+            live_preview = build_delete_preview(current)
+            if live_preview.get('previewId') != preview.get('previewId'):
+                raise ValueError('流程内容或关联记录已经变化，请重新预览删除范围')
+            data = current['data']
+            removed_attention = [row for row in (data.get('attention_inbox') or [])
+                                 if isinstance(row, dict)
+                                 and str(row.get('workflowId') or '') == workflow_id]
+            removed_attention_ids = {str(row.get('id') or '') for row in removed_attention}
+            data['research_workflows'] = [row for row in (data.get('research_workflows') or [])
+                                          if not (isinstance(row, dict)
+                                                  and str(row.get('id') or '') == workflow_id)]
+            for key in ('ai_research_delegations', 'ai_research_jobs',
+                        'research_workflow_receipts'):
+                data[key] = [row for row in (data.get(key) or [])
+                             if not (isinstance(row, dict)
+                                     and str(row.get('workflowId') or '') == workflow_id)]
+            data['attention_inbox'] = [row for row in (data.get('attention_inbox') or [])
+                                       if not (isinstance(row, dict)
+                                               and str(row.get('workflowId') or '') == workflow_id)]
+            data['attention_feedback'] = [row for row in (data.get('attention_feedback') or [])
+                                          if not (isinstance(row, dict)
+                                                  and str(row.get('itemId') or '') in removed_attention_ids)]
+            dispositions = []
+            for row in (data.get('attention_disposition_receipts') or []):
+                if not isinstance(row, dict):
+                    continue
+                target = row.get('target') if isinstance(row.get('target'), dict) else {}
+                member_ids = {str(value or '') for value in (row.get('memberIds') or [])}
+                references_workflow = (
+                    str(target.get('entityId') or '') == workflow_id
+                    or str(row.get('workflowId') or '') == workflow_id
+                    or bool(member_ids & removed_attention_ids))
+                if not references_workflow:
+                    dispositions.append(row)
+            data['attention_disposition_receipts'] = dispositions
+            timestamp = now_bj().isoformat(timespec='seconds')
+            suggestions = []
+            for row in (data.get('research_suggestions') or []):
+                if not isinstance(row, dict):
+                    continue
+                item = dict(row)
+                if str(item.get('workflowId') or '') == workflow_id:
+                    item.update(state='dismissed', workflowId=None, dismissedAt=timestamp,
+                                dismissReason='workflow_deleted')
+                suggestions.append(item)
+            data['research_suggestions'] = suggestions[-PROFILE_LIST_LIMITS['research_suggestions']:]
+            saved = _write_profile_unlocked(current)
+        _event_service_wake.set()
+        _ai_research_wake.set()
+        return {
+            'deleted': live_preview,
+            'workflows': research_workflows_status(saved),
+            'suggestions': research_suggestions_status(saved),
+        }
     if clean_action in {'ai_duty_preview', 'ai_duty_confirm'}:
         profile = load_profile()
         source = next((row for row in (profile.get('data') or {}).get('research_workflows') or []
@@ -8129,7 +8270,7 @@ def build_diagnostics_archive(report=None):
 # ---------------------------------------------------------------- HTTP 服务
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'DeepPulse/1.42.1'
+    server_version = 'DeepPulse/1.42.2'
     protocol_version = 'HTTP/1.1'
 
     # ---- 基础
@@ -8300,6 +8441,7 @@ class Handler(BaseHTTPRequestHandler):
                            'research_workflows': 1,
                            'research_workflow_preview': 1,
                            'research_workflow_permissions': 1,
+                           'research_workflow_delete': 1,
                            'research_result_cards': 1,
                            'research_template_parameters': 1,
                            'research_run_comparison': 1,

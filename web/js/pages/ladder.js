@@ -1,8 +1,8 @@
 /* 深脉 DeepPulse — 涨停梯队页 */
 
-import { api } from '../api.js?v=1.42.1';
-import { hbarChart } from '../charts.js?v=1.42.1';
-import { esc, fmtSeal, fmtPrice, fmtBig, fmtPct, pctClass } from '../util.js?v=1.42.1';
+import { api } from '../api.js?v=1.42.2';
+import { hbarChart } from '../charts.js?v=1.42.2';
+import { esc, fmtSeal, fmtPrice, fmtBig, fmtPct, pctClass } from '../util.js?v=1.42.2';
 
 let built = false;
 let mode = 'ZT';

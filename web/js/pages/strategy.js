@@ -1,9 +1,9 @@
 /* 深脉 DeepPulse — 策略页（情绪周期策略引擎 · 复盘与日记） */
 
-import { api } from '../api.js?v=1.42.1';
-import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.1';
-import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.1';
-import { EMBEDDED, generateWithDeepSeek } from '../bridge.js?v=1.42.1';
+import { api } from '../api.js?v=1.42.2';
+import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.2';
+import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.2';
+import { EMBEDDED, generateWithDeepSeek } from '../bridge.js?v=1.42.2';
 
 let built = false;
 let lastEm = null;   // 最近一次情绪数据（导出复盘/日历用）
@@ -23,6 +23,8 @@ let researchWatchPreview = null;
 let researchWatchTarget = null;
 let aiDutyPreview = null;
 let aiDutyTarget = null;
+let workflowDeletePreview = null;
+let workflowDeleteTarget = null;
 
 const MATRIX = [
   { phase: '冰点期', color: 'blue', range: '0≤T<20', pos: '0-2成', tip: '低暴露场景 · 等修复证据' },
@@ -182,6 +184,12 @@ export function init(container) {
           <div class="research-watch-preview" id="st-ai-duty-preview"><div class="empty compact">先预览模型、外发范围、预算和到期日，再逐项确认。</div></div>
         </div>
         <div class="research-watch-dialog-actions"><button type="button" class="btn ghost" data-ai-duty-close>取消</button><button type="button" class="btn primary" id="st-ai-duty-preview-btn">预览 AI 值班权限</button></div>
+      </dialog>
+
+      <dialog class="research-watch-dialog workflow-delete-dialog" id="st-workflow-delete-dialog" aria-labelledby="st-workflow-delete-title">
+        <div class="research-watch-dialog-head"><div><h2 id="st-workflow-delete-title" tabindex="-1">删除研究流程</h2><p>先核对将被清理的内容，再进行永久删除。</p></div><button type="button" class="icon-btn" data-workflow-delete-close aria-label="关闭删除确认">×</button></div>
+        <div class="research-watch-dialog-body" id="st-workflow-delete-body"><div class="empty compact">正在核对关联记录…</div></div>
+        <div class="research-watch-dialog-actions"><button type="button" class="btn ghost" data-workflow-delete-close>取消</button><button type="button" class="btn danger" id="st-workflow-delete-confirm" disabled>永久删除</button></div>
       </dialog>
 
       <section class="card span-12 hypothesis-lab" aria-labelledby="st-hyp-title">
@@ -667,6 +675,10 @@ export function init(container) {
       toast(workflow.kind === 'template' ? '模板方法已载入；请填写新标的并重新预览授权，旧证据不会继承' : '已复制为新草稿；原流程不变');
       return;
     }
+    if (action === 'delete') {
+      openWorkflowDeleteDialog(container, workflow);
+      return;
+    }
     if (action === 'review-draft') {
       const card = workflow.latestRun?.resultCard || (workflow.runs || []).slice(-1)[0]?.resultCard;
       if (!card?.reviewDraft) return;
@@ -835,6 +847,48 @@ export function init(container) {
       aiDutyDialog.close();
       toast('AI 研判值班已开启；仅新增官方披露会消耗额度', 'ok');
     } catch (error) { button.disabled = false; toast(error.message || '开启 AI 值班失败', 'err'); }
+  });
+  const deleteDialog = container.querySelector('#st-workflow-delete-dialog');
+  deleteDialog.addEventListener('click', e => {
+    if (e.target.closest('[data-workflow-delete-close]')) deleteDialog.close();
+  });
+  deleteDialog.addEventListener('close', () => {
+    workflowDeletePreview = null;
+    workflowDeleteTarget = null;
+    container.querySelector('#st-workflow-delete-body').innerHTML = '<div class="empty compact">正在核对关联记录…</div>';
+    container.querySelector('#st-workflow-delete-confirm').disabled = true;
+  });
+  container.querySelector('#st-workflow-delete-body').addEventListener('change', e => {
+    if (e.target.matches('[data-workflow-delete-check]')) {
+      container.querySelector('#st-workflow-delete-confirm').disabled = !e.target.checked;
+    }
+  });
+  container.querySelector('#st-workflow-delete-confirm').addEventListener('click', async e => {
+    if (!workflowDeletePreview || !workflowDeleteTarget) return;
+    const button = e.currentTarget;
+    button.disabled = true;
+    button.textContent = '正在删除…';
+    try {
+      const result = await api.mutateResearchWorkflow('delete_confirm', {
+        workflowId: workflowDeleteTarget.id,
+        previewId: workflowDeletePreview.previewId,
+        expectedRevision: workflowDeletePreview.profileRevision,
+        confirmations: [workflowDeletePreview.confirmationId],
+      });
+      researchWorkflowData = result.workflows;
+      state.researchWorkflows = researchWorkflowData;
+      researchSuggestionData = result.suggestions || researchSuggestionData;
+      state.researchSuggestions = researchSuggestionData;
+      renderResearchWorkflows(container);
+      renderResearchSuggestions(container);
+      bus.dispatchEvent(new CustomEvent('research-workflows', { detail: researchWorkflowData }));
+      deleteDialog.close();
+      toast(result.deleted.kind === 'template' ? '研究模板已删除' : '研究流程及其关联记录已删除', 'ok');
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = '永久删除';
+      toast(error.message || '删除研究流程失败', 'err');
+    }
   });
   bus.addEventListener('research-workflows', e => {
     researchWorkflowData = e.detail;
@@ -1592,11 +1646,41 @@ function renderResearchWorkflows(container) {
         <button class="btn sm" data-wf-action="ask" data-wf-id="${esc(item.id)}">让 DeepSeek 解读</button>
         ${card && (item.outputs || []).includes('review_note') ? `<button class="btn sm" data-wf-action="review-draft" data-wf-id="${esc(item.id)}">填入复盘草稿</button>` : ''}
         ${['active', 'paused'].includes(item.status) ? `<button class="btn sm ghost" data-wf-action="complete" data-wf-id="${esc(item.id)}">标记完成</button>` : ''}
+        <button class="btn sm ghost danger" data-wf-action="delete" data-wf-id="${esc(item.id)}">删除</button>
       </div>
     </article>`;
   }).join('');
   if (activeWorkflowAttention) requestAnimationFrame(() => renderWorkflowAttentionContext(container));
   if (pendingWorkflowFocus) requestAnimationFrame(() => focusResearchWorkflow(container, pendingWorkflowFocus));
+}
+
+async function openWorkflowDeleteDialog(container, workflow) {
+  workflowDeletePreview = null;
+  workflowDeleteTarget = workflow;
+  const dialog = container.querySelector('#st-workflow-delete-dialog');
+  const body = container.querySelector('#st-workflow-delete-body');
+  const confirmButton = container.querySelector('#st-workflow-delete-confirm');
+  body.innerHTML = '<div class="empty compact">正在核对执行记录、AI 草稿和提醒…</div>';
+  confirmButton.disabled = true;
+  confirmButton.textContent = '永久删除';
+  dialog.showModal();
+  container.querySelector('#st-workflow-delete-title')?.focus?.({ preventScroll: true });
+  try {
+    const result = await api.mutateResearchWorkflow('delete_preview', { workflowId: workflow.id });
+    workflowDeletePreview = result.preview;
+    const preview = result.preview;
+    body.innerHTML = `
+      <section class="workflow-delete-summary">
+        <span class="badge red">${preview.kind === 'template' ? '模板' : '研究流程'}</span>
+        <h3>${esc(preview.title)}</h3>
+        <div class="workflow-result-metrics"><span><b>${Number(preview.runCount || 0)}</b>次执行</span><span><b>${Number(preview.evidenceCount || 0)}</b>条候选证据</span><span><b>${Number(preview.aiJobCount || 0)}</b>份 AI 记录</span><span><b>${Number(preview.attentionCount || 0)}</b>条提醒</span></div>
+        <ul>${(preview.consequences || []).map(row => `<li>${esc(row)}</li>`).join('')}</ul>
+        <p>${esc(preview.boundary)}</p>
+        <label class="workflow-delete-confirmation"><input type="checkbox" data-workflow-delete-check><span>我已了解以上内容将被永久删除，且无法撤销</span></label>
+      </section>`;
+  } catch (error) {
+    body.innerHTML = `<div class="empty compact">${esc(error.message || '无法生成删除预览，请刷新后重试')}</div>`;
+  }
 }
 
 function reducedMotion() {

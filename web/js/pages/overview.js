@@ -1,12 +1,12 @@
 /* 深脉 DeepPulse — 总览页 */
 
-import { api } from '../api.js?v=1.42.1';
-import { state, bus, syncProfile } from '../store.js?v=1.42.1';
-import { loadJournal, loadWatch, loadAlerts, isBriefRead, setBriefRead } from '../store.js?v=1.42.1';
-import { gaugeChart, breadthChart, flowChart, sparkChart, hbarChart } from '../charts.js?v=1.42.1';
-import { fmtPct, fmtPrice, fmtBig, pctClass, esc, UP, DOWN, FLAT, PHASE_COLORS, fmtSeal, tradingState, toast } from '../util.js?v=1.42.1';
-import { buildProactiveBrief } from '../proactive.js?v=1.42.1';
-import { buildServiceCenterStatus } from '../service-center.js?v=1.42.1';
+import { api } from '../api.js?v=1.42.2';
+import { state, bus, syncProfile } from '../store.js?v=1.42.2';
+import { loadJournal, loadWatch, loadAlerts, isBriefRead, setBriefRead } from '../store.js?v=1.42.2';
+import { gaugeChart, breadthChart, flowChart, sparkChart, hbarChart } from '../charts.js?v=1.42.2';
+import { fmtPct, fmtPrice, fmtBig, pctClass, esc, UP, DOWN, FLAT, PHASE_COLORS, fmtSeal, tradingState, toast } from '../util.js?v=1.42.2';
+import { buildProactiveBrief } from '../proactive.js?v=1.42.2';
+import { buildServiceCenterStatus } from '../service-center.js?v=1.42.2';
 
 let built = false;
 let sparksAt = 0;
