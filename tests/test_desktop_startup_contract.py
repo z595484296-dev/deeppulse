@@ -18,6 +18,7 @@ class DesktopStartupContractTests(unittest.TestCase):
         self.assertIn('researchResultCardsVersion < 3', program)
         self.assertNotIn('researchResultCardsVersion != 1', program)
         self.assertIn('research_technical_indicators', program)
+        self.assertIn('research_search_handoff', program)
 
     def test_harness_probe_accepts_newer_result_card_versions(self):
         overlay = (
@@ -28,6 +29,7 @@ class DesktopStartupContractTests(unittest.TestCase):
         self.assertIn("Number(capabilities['research_result_cards']) >= 3", overlay)
         self.assertNotIn("capabilities['research_result_cards'] === 1", overlay)
         self.assertIn("capabilities['research_technical_indicators'] === 1", overlay)
+        self.assertIn("capabilities['research_search_handoff'] === 1", overlay)
 
     def test_web_probe_accepts_newer_result_card_versions(self):
         api = (
@@ -37,6 +39,7 @@ class DesktopStartupContractTests(unittest.TestCase):
         self.assertIn('Number(capabilities.research_result_cards) >= 3', api)
         self.assertNotIn('capabilities.research_result_cards === 1', api)
         self.assertIn('capabilities.research_technical_indicators === 1', api)
+        self.assertIn('capabilities.research_search_handoff === 1', api)
 
 
 if __name__ == '__main__':

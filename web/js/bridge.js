@@ -46,6 +46,26 @@ function trimResultCard(card) {
     question: card.question,
     target: card.target,
     summary: card.summary,
+    readiness: card.readiness,
+    keyFacts: (card.keyFacts || []).slice(0, 8).map(row => ({
+      kind: row.kind, title: row.title, detail: row.detail, sourceId: row.sourceId,
+      asOf: row.asOf, url: row.url,
+    })),
+    technicalAnalysis: card.technicalAnalysis ? {
+      status: card.technicalAnalysis.status,
+      asOf: card.technicalAnalysis.asOf,
+      observations: card.technicalAnalysis.observations,
+      lastClose: card.technicalAnalysis.lastClose,
+      movingAverages: (card.technicalAnalysis.movingAverages || []).slice(0, 5),
+      rsi14: card.technicalAnalysis.rsi14,
+      atr14: card.technicalAnalysis.atr14,
+      atrPct: card.technicalAnalysis.atrPct,
+      volume: card.technicalAnalysis.volume,
+      macd: card.technicalAnalysis.macd,
+      bollinger: card.technicalAnalysis.bollinger,
+      referenceLevels: (card.technicalAnalysis.referenceLevels || []).slice(0, 3),
+      boundary: card.technicalAnalysis.boundary,
+    } : null,
     sources: (card.sources || []).slice(0, 5).map(source => ({
       sourceId: source.sourceId,
       status: source.status,
@@ -58,6 +78,8 @@ function trimResultCard(card) {
       freshness: source.freshness,
     })),
     gaps: (card.gaps || []).slice(0, 12),
+    limitations: (card.limitations || []).slice(0, 10),
+    nextChecks: (card.nextChecks || []).slice(0, 10),
     sameUpstream: (card.sameUpstream || []).slice(0, 8),
     reviewState: card.reviewState,
     automaticConclusion: false,
@@ -167,6 +189,7 @@ export function boundedContext(value) {
         ...plain.researchWorkflows,
         items: (plain.researchWorkflows.items || []).slice(0, 8).map(item => trimWorkflowEvidence(item)),
       } : null,
+      researchHandoff: plain.researchHandoff || null,
       researchSuggestions: plain.researchSuggestions ? {
         ...plain.researchSuggestions,
         items: (plain.researchSuggestions.items || []).slice(0, 5),
@@ -189,6 +212,7 @@ export function boundedContext(value) {
     return {
       page: reduced.page, pageTitle: reduced.pageTitle, asOf: reduced.asOf,
       intent: reduced.intent,
+      researchHandoff: reduced.researchHandoff || null,
       proactiveBrief: reduced.proactiveBrief ? {
         ...reduced.proactiveBrief,
         facts: (reduced.proactiveBrief.facts || []).slice(0, 4),

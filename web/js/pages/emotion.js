@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 情绪周期页 */
 
-import { api } from '../api.js?v=1.42.7';
+import { api } from '../api.js?v=1.42.8';
 import { bus } from '../store.js?v=1.42.3';
 import { tempHistoryChart, ztIdxChart, hbarChart, distChart, intradayChart } from '../charts.js?v=1.42.3';
 import { esc, PHASE_COLORS, fmtPct, pctClass } from '../util.js?v=1.42.3';

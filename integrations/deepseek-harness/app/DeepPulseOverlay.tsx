@@ -141,6 +141,7 @@ async function probeBackend(baseUrl: string, signal: AbortSignal): Promise<strin
       && capabilities['research_suggestion_inbox'] === 1
       && capabilities['research_suggestion_preview'] === 1
       && capabilities['research_handoff'] === 1
+      && capabilities['research_search_handoff'] === 1
       && capabilities['research_journey'] === 1
       && capabilities['epaper_research_workflow'] === 1
       ? baseUrl
@@ -273,6 +274,7 @@ export function normalizeDeepPulseAsk(value: unknown): DeepPulseAsk | undefined 
   const akshareProvider = recordOf(akshareResearch['provider'])
   const akshareSummary = recordOf(akshareResearch['summary'])
   const researchWorkflows = recordOf(raw['researchWorkflows'])
+  const researchHandoff = recordOf(raw['researchHandoff'])
   const researchWorkflowSummary = recordOf(researchWorkflows['summary'])
   const researchWatchSummary = recordOf(researchWorkflows['watchSummary'])
   const researchWorkflowPermissions = recordOf(researchWorkflows['permissions'])
@@ -424,6 +426,11 @@ export function normalizeDeepPulseAsk(value: unknown): DeepPulseAsk | undefined 
     const card = recordOf(value)
     const target = recordOf(card['target'])
     const summary = recordOf(card['summary'])
+    const readiness = recordOf(card['readiness'])
+    const technical = recordOf(card['technicalAnalysis'])
+    const technicalVolume = recordOf(technical['volume'])
+    const technicalMacd = recordOf(technical['macd'])
+    const technicalBollinger = recordOf(technical['bollinger'])
     const sources = Array.isArray(card['sources']) ? card['sources'].slice(0, 5).map(value => {
       const source = recordOf(value)
       const freshness = recordOf(source['freshness'])
@@ -458,7 +465,31 @@ export function normalizeDeepPulseAsk(value: unknown): DeepPulseAsk | undefined 
         evidenceItems: finite(summary['evidenceItems']), staleItems: finite(summary['staleItems']),
         gapCount: finite(summary['gapCount']), sameUpstreamGroups: finite(summary['sameUpstreamGroups']),
       },
-      sources, gaps, sameUpstream, reviewState: short(card['reviewState'], 40),
+      readiness: {
+        status: short(readiness['status'], 40), label: short(readiness['label'], 80),
+        headline: short(readiness['headline'], 240), summary: short(readiness['summary'], 600),
+      },
+      keyFacts: Array.isArray(card['keyFacts']) ? card['keyFacts'].slice(0, 8).map(value => {
+        const row = recordOf(value)
+        return { kind: short(row['kind'], 30), title: short(row['title'], 240), detail: short(row['detail'], 600),
+          sourceId: short(row['sourceId'], 60), asOf: short(row['asOf'], 80), url: short(row['url'], 500) }
+      }) : [],
+      technicalAnalysis: Object.keys(technical).length ? {
+        status: short(technical['status'], 30), asOf: short(technical['asOf'], 80),
+        observations: finite(technical['observations']), lastClose: finite(technical['lastClose']),
+        movingAverages: Array.isArray(technical['movingAverages']) ? technical['movingAverages'].slice(0, 5).map(value => {
+          const row = recordOf(value)
+          return { period: finite(row['period']), value: finite(row['value']), distancePct: finite(row['distancePct']) }
+        }) : [],
+        rsi14: finite(technical['rsi14']), atr14: finite(technical['atr14']), atrPct: finite(technical['atrPct']),
+        volume: { latest: finite(technicalVolume['latest']), average20: finite(technicalVolume['average20']), ratioToAverage20: finite(technicalVolume['ratioToAverage20']) },
+        macd: { dif: finite(technicalMacd['dif']), dea: finite(technicalMacd['dea']), histogram: finite(technicalMacd['histogram']) },
+        bollinger: { lower: finite(technicalBollinger['lower']), middle: finite(technicalBollinger['middle']), upper: finite(technicalBollinger['upper']) },
+        boundary: short(technical['boundary'], 400),
+      } : null,
+      sources, gaps, sameUpstream,
+      limitations: uniqueStrings(card['limitations'], 10, 400), nextChecks: uniqueStrings(card['nextChecks'], 10, 400),
+      reviewState: short(card['reviewState'], 40),
       automaticConclusion: false, automaticTradingAction: false,
       boundary: short(card['boundary'], 400),
     } : null
@@ -1154,6 +1185,20 @@ export function normalizeDeepPulseAsk(value: unknown): DeepPulseAsk | undefined 
         boundary: short(researchWorkflows['boundary'], 400), items: researchWorkflowItems,
       } : null,
       researchWorkflow: standaloneResearchWorkflow,
+      researchHandoff: Object.keys(researchHandoff).length ? {
+        modelVersion: short(researchHandoff['modelVersion'], 60),
+        target: (() => { const target = recordOf(researchHandoff['target']); return { type: short(target['type'], 30), code: short(target['code'], 20), name: short(target['name'], 100) } })(),
+        evidenceAsOf: short(researchHandoff['evidenceAsOf'], 80), question: short(researchHandoff['question'], 1200),
+        tasks: Array.isArray(researchHandoff['tasks']) ? researchHandoff['tasks'].slice(0, 6).map(value => {
+          const task = recordOf(value)
+          return { id: short(task['id'], 60), title: short(task['title'], 120), instruction: short(task['instruction'], 600), sources: short(task['sources'], 300) }
+        }) : [],
+        completedLocally: Array.isArray(researchHandoff['completedLocally']) ? researchHandoff['completedLocally'].slice(0, 4).map(value => {
+          const task = recordOf(value)
+          return { id: short(task['id'], 60), title: short(task['title'], 120), summary: short(task['summary'], 500) }
+        }) : [],
+        outputContract: { citationRequired: true, sourceDateRequired: true, noTradingRecommendation: true },
+      } : null,
       researchSuggestions: Object.keys(researchSuggestions).length ? {
         modelVersion: short(researchSuggestions['modelVersion'], 60),
         generatedAt: short(researchSuggestions['generatedAt'], 80),
@@ -1339,7 +1384,7 @@ export function formatDeepPulsePrompt(ask: DeepPulseAsk): string {
     '13. researchCockpit 是透明规则与用户明确调整形成的研究队列，不是市场机会排名或模型目标推断；只能解释排序依据和建议下一步，不得替用户调整优先级、改写假设或触发交易。',
     '14. researchMemory 只来自用户明确确认的假设复盘；可用于比较研究结构和总结方法改进，但不得统计交易胜率、根据收益倒推因果、自动保存方法结论、自动修改策略或触发交易。',
     '15. akshareResearch 是用户按数据包选择并按需生成的研究增强背景；只能使用 selection 中已授权的数据包。必须检查每项 asOf、status、source.interface、source.independentGroup 和 interfaceHealth；陈旧、缺失或接口失败的数据不得描述为当前事实，最终上游相同的指标不能算独立互证。这些指标不参与情绪温度、仓位区间、提醒或交易触发。',
-    '16. researchWorkflows 是用户预览并明确授权后的研究计划；你只能解释、拆解或建议下一步，不得改变来源范围、权限、提醒和值守状态，不得代替用户执行来源访问或触发交易。latestRun 只代表最近一次按授权范围收集到的候选证据；resultCard 是事实、血缘、陈旧项和缺口的清单，不是自动结论。templateSpec 只允许复用方法，新标的必须重新预览，不继承旧运行或结论；runComparison 只比较两次收集的数量、状态和陈旧度，不代表研究假设增强或减弱。lineage 只记录研究方法版本及来源，evidenceTimeline 只记录观察时点、数据时点和上游；watch 只表示用户逐流程授权后的值守状态和已保存事实变化，你不得开启、暂停、恢复或扩展值守，也不得把变化解释为利好利空。',
+    '16. researchWorkflows 是用户预览并明确授权后的研究计划；通常你只能解释、拆解或建议下一步，不得改变来源范围、权限、提醒和值守状态，也不得触发交易。只有当 context.intent=continue-research-with-tools 且存在 researchHandoff 时，才允许按其中列出的 tasks 使用公开网页搜索、打开和只读分析工具补证；不得扩大对象或任务范围，不得登录、写入外部系统、变更深脉状态或执行交易，并必须返回可直接打开的来源链接和资料日期。latestRun 只代表最近一次按授权范围收集到的候选证据；resultCard 是事实、血缘、陈旧项和缺口的清单，不是自动结论。templateSpec 只允许复用方法，新标的必须重新预览，不继承旧运行或结论；runComparison 只比较两次收集的数量、状态和陈旧度，不代表研究假设增强或减弱。lineage 只记录研究方法版本及来源，evidenceTimeline 只记录观察时点、数据时点和上游；watch 只表示用户逐流程授权后的值守状态和已保存事实变化，你不得开启、暂停、恢复或扩展值守，也不得把变化解释为利好利空。',
     '17. researchSuggestions 只由用户自选、已保存假设和明确数据缺口生成，是可编辑研究草稿建议，不是目标推断、机会排名或行情预测。journey 只记录用户明确触发的载入、预览、创建与运行阶段，不代表模型采纳或结论成立。你可以解释依据、阶段和缺口，但不得替用户载入、忽略、恢复、授权、创建或运行流程；dismissed、accepted、expired 项不得当作当前待办。',
   ].join('\n')
 }

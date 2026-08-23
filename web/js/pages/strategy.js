@@ -1,9 +1,9 @@
 /* 深脉 DeepPulse — 策略页（情绪周期策略引擎 · 复盘与日记） */
 
-import { api } from '../api.js?v=1.42.7';
+import { api } from '../api.js?v=1.42.8';
 import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.3';
 import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.3';
-import { EMBEDDED, generateWithDeepSeek } from '../bridge.js?v=1.42.3';
+import { EMBEDDED, askDeepSeek, generateWithDeepSeek } from '../bridge.js?v=1.42.8';
 
 let built = false;
 let lastEm = null;   // 最近一次情绪数据（导出复盘/日历用）
@@ -661,6 +661,34 @@ export function init(container) {
     if (action === 'watch-change') {
       const comparison = button.closest('.workflow-item')?.querySelector('.workflow-comparison');
       if (comparison) comparison.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+    if (action === 'harness-research') {
+      const card = workflow.latestRun?.resultCard || (workflow.runs || []).slice(-1)[0]?.resultCard;
+      if (!card) {
+        toast('请先执行一次研究流程，形成可交接的证据底稿', 'err');
+        return;
+      }
+      const handoff = buildHarnessResearchHandoff(workflow, card);
+      const question = harnessResearchPrompt(handoff);
+      button.disabled = true;
+      try {
+        if (EMBEDDED) {
+          const requestId = askDeepSeek({
+            question,
+            context: { intent: 'continue-research-with-tools', researchHandoff: handoff, researchWorkflow: workflow },
+          });
+          if (!requestId) throw new Error('Harness 未接收研究任务');
+          toast('研究任务已交给 DeepSeek Harness；正在切回会话', 'ok', 5000);
+        } else {
+          await navigator.clipboard.writeText(question);
+          toast('研究任务已复制，可粘贴到 DeepSeek Harness 继续查证', 'ok', 6000);
+        }
+      } catch (error) {
+        toast(error.message || '研究任务交接失败', 'err', 7000);
+      } finally {
+        button.disabled = false;
+      }
       return;
     }
     if (action === 'ask') {
@@ -1525,6 +1553,74 @@ async function refreshResearchWorkflows(container) {
   }
 }
 
+function buildHarnessResearchHandoff(workflow, card) {
+  const target = workflow?.target || card?.target || {};
+  const technical = card?.technicalAnalysis || {};
+  const tasks = [
+    {
+      id: 'financial_report',
+      title: '半年报关键财务指标',
+      instruction: '查阅 2026 年半年度报告原文，提取营业收入、归母净利润、扣非净利润、毛利率、经营现金流及同比变化，并标注报告期与页码或章节。',
+      sources: '交易所、巨潮资讯或公司官网的报告原文',
+    },
+    {
+      id: 'buyback_progress',
+      title: '回购进展',
+      instruction: '检索后续回购进展公告，核对回购价格区间、累计回购股数、累计金额、占总股本比例及公告日期；若无更新，明确检索截止时间。',
+      sources: '交易所、巨潮资讯或公司官网公告',
+    },
+    {
+      id: 'earnings_briefing',
+      title: '半年度业绩说明会',
+      instruction: '查找 2026 年半年度业绩说明会、投资者关系活动记录或问答原文，归纳管理层对业绩驱动、风险与前景的表述，区分原话、概括和你的推断。',
+      sources: '公司公告、投资者关系记录和公司官网',
+    },
+    {
+      id: 'peer_comparison',
+      title: '同行估值与股价表现',
+      instruction: '选择 3–5 家业务可比公司，说明入选口径；按同一数据日比较 PE、PB、营收/利润增速和近 20/60/90 个交易日股价表现，记录估值口径和数据来源。',
+      sources: '公司定期报告、交易所行情及可信市场数据源',
+    },
+  ];
+  const completedLocally = technical.status === 'ready' ? [{
+    id: 'technical_indicators',
+    title: '90 日量价与技术指标',
+    summary: `深脉已按截至 ${technical.asOf || '--'} 的 ${Number(technical.observations || 0)} 个交易日数据计算均线、成交量、RSI、ATR、MACD、布林带和滚动高低参考位。`,
+  }] : [];
+  return {
+    modelVersion: 'research-search-handoff-v1',
+    target: { type: target.type || 'stock', code: target.code || '', name: target.name || '' },
+    evidenceAsOf: card?.generatedAt || workflow?.updatedAt || '',
+    question: workflow?.question || card?.question || '',
+    tasks,
+    completedLocally,
+    outputContract: {
+      sections: ['事实', '管理层表述', '同行对比', '推断', '未核验项', '反证条件'],
+      citationRequired: true,
+      sourceDateRequired: true,
+      noTradingRecommendation: true,
+    },
+  };
+}
+
+function harnessResearchPrompt(handoff) {
+  const target = `${handoff.target.name || '研究对象'}${handoff.target.code ? `（${handoff.target.code}）` : ''}`;
+  return [
+    `请为 ${target} 继续完成以下研究任务。你可以使用可用的搜索、网页打开和阅读工具查证公开资料。`,
+    `原研究问题：${handoff.question || '未填写'}`,
+    `深脉证据时点：${handoff.evidenceAsOf || '未披露'}`,
+    '',
+    ...handoff.tasks.map((task, index) => `${index + 1}. ${task.title}：${task.instruction} 优先来源：${task.sources}。`),
+    '',
+    ...(handoff.completedLocally.length ? [
+      '无需重复采集的本地成果：',
+      ...handoff.completedLocally.map(row => `- ${row.title}：${row.summary}`),
+      '',
+    ] : []),
+    '输出要求：逐项给出结论状态（已核验/部分核验/未找到），每项注明数据日期并附可直接打开的来源链接；严格区分公告事实、管理层表述、市场数据和你的推断；列出仍缺信息与反证条件。不要给出买卖、仓位或收益承诺。',
+  ].join('\n');
+}
+
 function renderResearchWorkflows(container) {
   const root = container.querySelector('#st-workflow-list');
   if (!root || !researchWorkflowData) return;
@@ -1583,6 +1679,7 @@ function renderResearchWorkflows(container) {
         <small>${esc(technical.boundary || '滚动高低点仅为统计参考位，不构成买卖信号。')}</small>
       </details>
     </section>` : '';
+    const handoff = card ? buildHarnessResearchHandoff(item, card) : null;
     const resultCard = card ? `<section class="workflow-result-card" data-readiness="${esc(readiness.status || 'legacy')}" aria-label="研究结果">
       <div class="workflow-result-head"><b>研究结果</b><span>${Number(cardSummary.usableSources || 0)}/${Number(cardSummary.selectedSources || 0)} 来源可用 · 数据时点 ${esc(formatHypothesisTime(card.generatedAt))}</span></div>
       <div class="workflow-result-answer">
@@ -1593,6 +1690,12 @@ function renderResearchWorkflows(container) {
       ${keyFacts.length ? `<section class="workflow-key-facts"><h4>本次确认到的事实与线索</h4><ol>${keyFacts.map(row => `<li data-kind="${esc(row.kind || 'fact')}"><div><b>${esc(row.title)}</b><span>${esc(row.detail || '')}</span></div><small>${esc(sources[row.sourceId]?.label || row.sourceId)}${row.asOf ? ` · ${esc(formatHypothesisTime(row.asOf))}` : ''}${row.kind === 'context' ? ' · 背景线索，非因果证据' : ''}${row.url ? ` · <a href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">查看原文</a>` : ''}</small></li>`).join('')}</ol></section>` : '<div class="workflow-result-empty">本次没有形成可展示的事实摘要。</div>'}
       ${(card.limitations || []).length ? `<section class="workflow-result-limitations"><h4>为什么现在还不能直接下结论</h4><ul>${card.limitations.map(row => `<li>${esc(row)}</li>`).join('')}</ul></section>` : ''}
       ${(card.nextChecks || []).length ? `<section class="workflow-next-checks"><h4>下一步最值得补什么</h4><ol>${card.nextChecks.map(row => `<li>${esc(row)}</li>`).join('')}</ol></section>` : ''}
+      <section class="workflow-harness-handoff" aria-label="DeepSeek Harness 继续研究">
+        <div><h4>交给 DeepSeek Harness 继续查证</h4><p>${handoff.tasks.length} 项需要联网阅读公告和同业数据；${handoff.completedLocally.length ? '90 日技术指标已由深脉完成，会随证据底稿一起带入。' : '当前技术指标尚未形成，将作为缺口说明。'}</p></div>
+        <div class="workflow-handoff-tags">${handoff.tasks.map(row => `<span>${esc(row.title)}</span>`).join('')}${handoff.completedLocally.map(row => `<span data-state="done">✓ ${esc(row.title)}</span>`).join('')}</div>
+        <button class="btn sm primary" data-wf-action="harness-research" data-wf-id="${esc(item.id)}">${EMBEDDED ? '在 Harness 打开研究' : '复制研究任务'}</button>
+        <small>只执行公开资料的只读搜索与分析，不改变深脉来源授权、值守、研究结论或交易状态。</small>
+      </section>
       ${latestAnswerJob?.status === 'failed_provider' ? `<div class="workflow-lineage-warn"><b>最近一次 AI 研判未完成</b><span>${latestAnswerJob.errorCode === 'invalid_output' ? '返回结构不完整，可重新生成' : '提供方调用失败，请检查连接后重试'}</span></div>` : ''}
       <div class="workflow-result-actions"><button class="btn sm" data-wf-action="evidence" data-wf-id="${esc(item.id)}">查看完整证据</button><button class="btn sm primary" data-wf-action="ask" data-wf-id="${esc(item.id)}">${answerButtonLabel}</button></div>
       <details class="workflow-source-health"><summary>数据采集与来源健康度</summary>

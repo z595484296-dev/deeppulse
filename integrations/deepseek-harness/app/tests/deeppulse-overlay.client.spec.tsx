@@ -17,7 +17,7 @@ afterEach(() => {
 })
 
 function response(ok: boolean, body = '', json: unknown = {
-  data: { version: '1.42.3', capabilities: { proactive_target: 1, disposition_receipts: 1, observation_rules: 1, observation_rule_preview: 1, observation_rule_receipts: 1, research_suggestion_inbox: 1, research_suggestion_preview: 1, research_handoff: 1, research_journey: 1, tdx_read_only: true, proactive_brief: 1, profile_brief_receipts: 1, attention_center: 1, profile_attention: 1, attention_learning: 1, attention_triage: 1, attention_center_only_boundary: 1, chat_answer_freshness: 1, chat_action_plan: 1, chat_action_receipts: 1, background_monitor: 1, market_routine: 1, routine_trial: 1, routine_trial_confirm: 1, routine_authorization_receipts: 1, akshare_enrichment: 1, akshare_research_snapshot: 1, akshare_research_packs: 1, akshare_interface_health: 1, source_lineage: 1, event_impact: 2, event_background_service: 1, event_relevance_learning: 1, event_relevance_preview: 1, event_relevance_delivery_filter: 1, research_hypotheses: 1, hypothesis_due_reminders: 1, hypothesis_evidence_candidates: 1, hypothesis_market_control: 1, unified_delivery: 1, desktop_system_notifications: 1, epaper_delivery_receipts: 1, notification_deep_links: 1, delivery_timeline: 1, product_diagnostics: 1, diagnostics_export: 1, desktop_heartbeat: 1, diagnostic_repairs: 1, diagnostic_history: 1, diagnostic_issue_template: 1, service_plan_preview: 1, service_plan_confirm: 1, routine_timeline: 1, routine_skip_pause: 1, routine_effectiveness: 1, routine_effect_suggestions: 1, routine_effect_undo: 1, research_cockpit: 1, research_priority_controls: 1, research_cockpit_context: 1, research_memory: 1, research_memory_controls: 1, research_memory_context: 1, research_workflows: 1, research_workflow_preview: 1, research_workflow_permissions: 1, research_result_cards: 1, research_template_parameters: 1, research_run_comparison: 1, research_workflow_lineage: 1, research_evidence_timeline: 1, research_watch: 1, ai_research_duty: 1, ai_research_job_receipts: 1, ai_research_budget: 1, ai_provider_trust_gate: 1, ai_provider_synthetic_verification: 1, ai_provider_secret_isolation: 1, ai_provider_service_authorization: 1, ai_draft_review_receipts: 1, ai_service_management: 1, ai_global_budget_gate: 1, ai_onboarding_journey: 1, epaper_research_workflow: 1, epaper_gateway: 1 } },
+  data: { version: '1.42.8', capabilities: { proactive_target: 1, disposition_receipts: 1, observation_rules: 1, observation_rule_preview: 1, observation_rule_receipts: 1, research_suggestion_inbox: 1, research_suggestion_preview: 1, research_handoff: 1, research_search_handoff: 1, research_journey: 1, tdx_read_only: true, proactive_brief: 1, profile_brief_receipts: 1, attention_center: 1, profile_attention: 1, attention_learning: 1, attention_triage: 1, attention_center_only_boundary: 1, chat_answer_freshness: 1, chat_action_plan: 1, chat_action_receipts: 1, background_monitor: 1, market_routine: 1, routine_trial: 1, routine_trial_confirm: 1, routine_authorization_receipts: 1, akshare_enrichment: 1, akshare_research_snapshot: 1, akshare_research_packs: 1, akshare_interface_health: 1, source_lineage: 1, event_impact: 2, event_background_service: 1, event_relevance_learning: 1, event_relevance_preview: 1, event_relevance_delivery_filter: 1, research_hypotheses: 1, hypothesis_due_reminders: 1, hypothesis_evidence_candidates: 1, hypothesis_market_control: 1, unified_delivery: 1, desktop_system_notifications: 1, epaper_delivery_receipts: 1, notification_deep_links: 1, delivery_timeline: 1, product_diagnostics: 1, diagnostics_export: 1, desktop_heartbeat: 1, diagnostic_repairs: 1, diagnostic_history: 1, diagnostic_issue_template: 1, service_plan_preview: 1, service_plan_confirm: 1, routine_timeline: 1, routine_skip_pause: 1, routine_effectiveness: 1, routine_effect_suggestions: 1, routine_effect_undo: 1, research_cockpit: 1, research_priority_controls: 1, research_cockpit_context: 1, research_memory: 1, research_memory_controls: 1, research_memory_context: 1, research_workflows: 1, research_workflow_preview: 1, research_workflow_permissions: 1, research_result_cards: 3, research_technical_indicators: 1, research_template_parameters: 1, research_run_comparison: 1, research_workflow_lineage: 1, research_evidence_timeline: 1, research_watch: 1, ai_research_duty: 1, ai_research_job_receipts: 1, ai_research_budget: 1, ai_provider_trust_gate: 1, ai_provider_synthetic_verification: 1, ai_provider_secret_isolation: 1, ai_provider_service_authorization: 1, ai_draft_review_receipts: 1, ai_service_management: 1, ai_global_budget_gate: 1, ai_onboarding_journey: 1, epaper_research_workflow: 1, epaper_gateway: 1 } },
 }): Response {
   return { ok, text: async () => body, json: async () => json } as Response
 }
@@ -590,6 +590,37 @@ describe('DeepPulse Harness bridge', () => {
     const prompt = formatDeepPulsePrompt(ask!)
     expect(prompt).toContain('researchWorkflows')
     expect(prompt).toContain('不得改变来源范围、权限、提醒和值守状态')
+  })
+
+  it('keeps an explicit public-search handoff bounded and auditable', () => {
+    const ask = normalizeDeepPulseAsk({
+      type: 'dp-ask', question: '继续查证', context: {
+        intent: 'continue-research-with-tools',
+        researchHandoff: {
+          modelVersion: 'research-search-handoff-v1',
+          target: { type: 'stock', code: '601138', name: '工业富联', secret: 'drop target' },
+          evidenceAsOf: '2026-08-23T15:47:00+08:00',
+          question: '工业富联买卖点研究',
+          tasks: [{ id: 'financial_report', title: '半年报关键财务指标', instruction: '读取报告原文', sources: '交易所', secret: 'drop task' }],
+          completedLocally: [{ id: 'technical_indicators', title: '90 日量价与技术指标', summary: '90 个交易日', secret: 'drop local' }],
+          outputContract: { citationRequired: true, sourceDateRequired: true, noTradingRecommendation: true, injected: 'drop contract' },
+          secret: 'drop root',
+        },
+      },
+    })
+    expect(ask).toMatchObject({ context: {
+      intent: 'continue-research-with-tools',
+      researchHandoff: {
+        modelVersion: 'research-search-handoff-v1', target: { code: '601138' },
+        tasks: [{ id: 'financial_report', title: '半年报关键财务指标' }],
+        completedLocally: [{ id: 'technical_indicators' }],
+        outputContract: { citationRequired: true, sourceDateRequired: true, noTradingRecommendation: true },
+      },
+    } })
+    expect(JSON.stringify(ask)).not.toContain('drop ')
+    const prompt = formatDeepPulsePrompt(ask!)
+    expect(prompt).toContain('公开网页搜索、打开和只读分析工具')
+    expect(prompt).toContain('不得登录、写入外部系统')
   })
 
   it('formats source priority, freshness, and untrusted-data instructions into the prompt', () => {

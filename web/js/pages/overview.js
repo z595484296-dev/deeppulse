@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 总览页 */
 
-import { api } from '../api.js?v=1.42.7';
+import { api } from '../api.js?v=1.42.8';
 import { state, bus, syncProfile } from '../store.js?v=1.42.3';
 import { loadJournal, loadWatch, loadAlerts, isBriefRead, setBriefRead } from '../store.js?v=1.42.3';
 import { gaugeChart, breadthChart, flowChart, sparkChart, hbarChart } from '../charts.js?v=1.42.3';

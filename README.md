@@ -4,7 +4,13 @@
 > 一台放在桌面上的金融工作台：以 A 股**情绪周期分析**为核心，
 > 把涨停、连板、炸板、溢价、宽度、量能与资金流，压缩成一颗 0-100° 的**情绪温度**。
 
-![version](https://img.shields.io/badge/version-1.42.7-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+![version](https://img.shields.io/badge/version-1.42.8-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+
+### Harness 联网研究交接（v1.42.8）
+
+- 研究结果卡会把需要阅读公告、说明会材料和同业数据的事项整理为结构化任务，一键交给 DeepSeek Harness 使用公开搜索工具继续查证。
+- 深脉已完成的 90 日技术指标会随证据时点一起带入，不会被重复标成缺失；Harness 需逐项返回资料日期、直接来源链接、事实、推断和未核验项。
+- 交接只授权公开资料的只读研究，不会改变数据源权限、研究值守、结论或交易状态；独立窗口可复制同一任务后手动粘贴到 Harness。
 
 ### 研究流程本地技术指标（v1.42.7）
 

@@ -1,7 +1,7 @@
 /* 深脉 DeepPulse — 统一提醒中心与注意力调度 */
 
 import { attentionDecision, digestMessage, makeAttentionItem, nextMorning } from './attention.js?v=1.42.3';
-import { api } from './api.js?v=1.42.7';
+import { api } from './api.js?v=1.42.8';
 import {
   attentionLearningContext, bus, loadAttentionInbox, loadAttentionPreferences,
   pushAttentionItem, resetAttentionLearning, saveAttentionPreferences, syncProfile,

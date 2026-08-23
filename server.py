@@ -219,7 +219,7 @@ UA_HEADERS = {
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'  # 东财公开 token
 TDX_ENABLED = os.environ.get('DEEPPULSE_TDX_ENABLED', '1').strip().lower() not in ('0', 'false', 'off')
 TDX_HOST = '127.0.0.1:17709'
-VERSION = '1.42.7'
+VERSION = '1.42.8'
 
 _desktop_heartbeat_lock = threading.Lock()
 _desktop_heartbeat = {
@@ -8589,7 +8589,7 @@ def build_diagnostics_archive(report=None):
 # ---------------------------------------------------------------- HTTP 服务
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'DeepPulse/1.42.7'
+    server_version = 'DeepPulse/1.42.8'
     protocol_version = 'HTTP/1.1'
 
     # ---- 基础
@@ -8790,6 +8790,7 @@ class Handler(BaseHTTPRequestHandler):
                             'research_suggestion_inbox': 1,
                            'research_suggestion_preview': 1,
                            'research_handoff': 1,
+                           'research_search_handoff': 1,
                            'research_journey': 1,
                            'epaper_gateway': 1,
                            'epaper_research_workflow': 1,

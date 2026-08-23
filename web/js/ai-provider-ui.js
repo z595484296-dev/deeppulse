@@ -1,6 +1,6 @@
 /* DeepPulse — shared, secret-safe DeepSeek provider trust gate. */
 
-import { api } from './api.js?v=1.42.7';
+import { api } from './api.js?v=1.42.8';
 import { esc, toast } from './util.js?v=1.42.3';
 
 let dialog = null;

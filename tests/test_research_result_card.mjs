@@ -19,6 +19,14 @@ test('research result leads with an answer and readable evidence instead of coun
   assert.match(strategy, /量价与技术指标/);
   assert.match(strategy, /本地确定性计算/);
   assert.match(strategy, /滚动高低参考位与计算口径/);
+  assert.match(strategy, /data-wf-action="harness-research"/);
+  assert.match(strategy, /在 Harness 打开研究/);
+  assert.match(strategy, /半年报关键财务指标/);
+  assert.match(strategy, /回购进展/);
+  assert.match(strategy, /半年度业绩说明会/);
+  assert.match(strategy, /同行估值与股价表现/);
+  assert.match(strategy, /无需重复采集的本地成果/);
+  assert.match(strategy, /intent: 'continue-research-with-tools'/);
 });
 
 test('result contract distinguishes facts context limitations and readiness', () => {

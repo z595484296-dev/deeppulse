@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 状态存储：会话状态 + 本机统一档案（各运行端共享） */
 
-import { api } from './api.js?v=1.42.7';
+import { api } from './api.js?v=1.42.8';
 import { normalizeAttentionPreferences } from './attention.js?v=1.42.3';
 
 export const state = {
