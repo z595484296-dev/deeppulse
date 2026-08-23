@@ -16,10 +16,14 @@ test('research result leads with an answer and readable evidence instead of coun
   assert.match(strategy, /本次研究综合研判/);
   assert.match(strategy, /直接回答（置信度/);
   assert.match(strategy, /数据采集与来源健康度/);
+  assert.match(strategy, /量价与技术指标/);
+  assert.match(strategy, /本地确定性计算/);
+  assert.match(strategy, /滚动高低参考位与计算口径/);
 });
 
 test('result contract distinguishes facts context limitations and readiness', () => {
-  assert.match(workflow, /research-result-card-v2/);
+  assert.match(workflow, /research-result-card-v3/);
+  assert.match(workflow, /'technicalAnalysis': technical_analysis/);
   assert.match(workflow, /'readiness': readiness/);
   assert.match(workflow, /'keyFacts': highlights/);
   assert.match(workflow, /'limitations':/);

@@ -44,6 +44,7 @@ $runtimeFiles = @(
     'research_hypothesis.py',
     'research_memory.py',
     'research_workflow.py',
+    'technical_indicators.py',
     'research_watch.py',
     'ai_research_duty.py',
     'ai_provider.py',

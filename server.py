@@ -43,6 +43,13 @@ except Exception:
     tdx_local_api = None
 
 try:
+    from technical_indicators import (calculate as calculate_technical_indicators,
+                                      MODEL_VERSION as TECHNICAL_INDICATORS_MODEL_VERSION)
+except Exception:
+    calculate_technical_indicators = None
+    TECHNICAL_INDICATORS_MODEL_VERSION = 'technical-indicators-unavailable'
+
+try:
     from event_impact import build_event_impact, MODEL_VERSION as EVENT_IMPACT_MODEL_VERSION
 except Exception:
     build_event_impact = None
@@ -212,7 +219,7 @@ UA_HEADERS = {
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'  # 东财公开 token
 TDX_ENABLED = os.environ.get('DEEPPULSE_TDX_ENABLED', '1').strip().lower() not in ('0', 'false', 'off')
 TDX_HOST = '127.0.0.1:17709'
-VERSION = '1.42.6'
+VERSION = '1.42.7'
 
 _desktop_heartbeat_lock = threading.Lock()
 _desktop_heartbeat = {
@@ -5263,6 +5270,8 @@ def _workflow_series_metrics(history, benchmark=None):
         'volumeCoverage': round(volume_count / len(rows), 4),
         'amountCoverage': round(amount_count / len(rows), 4),
     }
+    if calculate_technical_indicators:
+        metrics['technicalIndicators'] = calculate_technical_indicators(rows)
     benchmark_rows = [row for row in benchmark or [] if isinstance(row, dict)]
     benchmark_by_date = {str(row.get('date') or ''): row for row in benchmark_rows}
     common = [(row, benchmark_by_date.get(str(row.get('date') or ''))) for row in rows]
@@ -5583,6 +5592,29 @@ def _manual_ai_research_job(workflow, run, current_time, request_id=''):
             'url': str(fact.get('url') or '')[:500],
             'derivedBy': 'DeepPulse deterministic result card',
         })
+    technical = (result_card.get('technicalAnalysis')
+                 if isinstance(result_card.get('technicalAnalysis'), dict) else {})
+    if technical.get('status') == 'ready':
+        source_id = str(technical.get('sourceId') or 'market_quote')[:120]
+        target_source = next((row for row in frozen if row.get('sourceId') == source_id), None)
+        if target_source and len(target_source['evidence']) < 16:
+            technical_ref = {
+                key: technical.get(key) for key in (
+                    'modelVersion', 'status', 'observations', 'asOf', 'lastClose',
+                    'movingAverages', 'volume', 'rsi14', 'atr14', 'atrPct',
+                    'macd', 'bollinger', 'referenceLevels', 'methods', 'boundary')
+                if technical.get(key) is not None
+            }
+            target_source['evidence'].append({
+                'id': 'technical-indicators:' + str(run.get('id') or '')[:120],
+                'title': '冻结日K的本地技术指标计算',
+                'summary': json.dumps(technical_ref, ensure_ascii=False,
+                                      sort_keys=True, separators=(',', ':'))[:6000],
+                'asOf': str(technical.get('asOf') or run.get('ranAt') or '')[:80],
+                'derivedBy': str(technical.get('modelVersion') or
+                                 TECHNICAL_INDICATORS_MODEL_VERSION),
+                'notTradingSignal': True,
+            })
     token = re.sub(r'[^a-zA-Z0-9_-]', '', str(request_id or ''))[:48] or secrets.token_hex(12)
     job_id = 'ai-job:manual:' + hashlib.sha256(
         ('%s|%s|%s' % (workflow.get('id'), run.get('id'), token)).encode('utf-8')).hexdigest()[:24]
@@ -8557,7 +8589,7 @@ def build_diagnostics_archive(report=None):
 # ---------------------------------------------------------------- HTTP 服务
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'DeepPulse/1.42.6'
+    server_version = 'DeepPulse/1.42.7'
     protocol_version = 'HTTP/1.1'
 
     # ---- 基础
@@ -8729,13 +8761,14 @@ class Handler(BaseHTTPRequestHandler):
                            'research_workflow_preview': 1,
                            'research_workflow_permissions': 1,
                            'research_workflow_delete': 1,
-                           'research_result_cards': 2,
+                           'research_result_cards': 3,
                            'research_price_history': 1,
                            'research_template_parameters': 1,
                            'research_run_comparison': 1,
                            'research_workflow_lineage': 1,
                            'research_evidence_timeline': 1,
                            'research_inline_ai_answer': 1,
+                           'research_technical_indicators': 1,
                             'research_watch': 1,
                                       'ai_research_duty': 1,
                                       'ai_research_job_receipts': 1,

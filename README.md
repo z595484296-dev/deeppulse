@@ -4,7 +4,11 @@
 > 一台放在桌面上的金融工作台：以 A 股**情绪周期分析**为核心，
 > 把涨停、连板、炸板、溢价、宽度、量能与资金流，压缩成一颗 0-100° 的**情绪温度**。
 
-![version](https://img.shields.io/badge/version-1.42.6-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+![version](https://img.shields.io/badge/version-1.42.7-4f8cff) ![license](https://img.shields.io/badge/license-MIT-a855f7) ![deps](https://img.shields.io/badge/依赖-零第三方-2ebd85)
+
+### 研究流程本地技术指标（v1.42.7）
+
+当研究问题需要趋势、量价或买卖点核验时，深脉会在同一次冻结行情中确定性计算 SMA(5/10/20/30/60)、RSI(14)、ATR(14)、MACD、布林带、量能比以及 10/20/60 日滚动高低参考位。结果卡展示数据时点和公式口径，并将完整结构提供给显式触发的 DeepSeek 研判；滚动高低点始终标注为统计参考，不自动升级成支撑阻力、交易信号或投资建议。
 
 ### 研究结果即时 AI 研判（v1.42.6）
 

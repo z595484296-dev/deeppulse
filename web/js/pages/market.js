@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 行情页（个股K线 + 实时行情） */
 
-import { api } from '../api.js?v=1.42.6';
+import { api } from '../api.js?v=1.42.7';
 import { marketState, addWatch, loadWatch, emit, state } from '../store.js?v=1.42.3';
 import { klineChart } from '../charts.js?v=1.42.3';
 import { fmtPct, fmtPrice, fmtBig, pctClass, esc, debounce, toast, UP, DOWN, phaseBandsOf } from '../util.js?v=1.42.3';

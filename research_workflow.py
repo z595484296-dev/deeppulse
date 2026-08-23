@@ -140,6 +140,7 @@ def build_result_card(item, run):
     evidence_total = 0
     stale_total = 0
     has_price_history = False
+    technical_analysis = None
     for result in value.get('results') if isinstance(value.get('results'), list) else []:
         if not isinstance(result, dict):
             continue
@@ -193,6 +194,13 @@ def build_result_card(item, run):
                         detail += '，日内 %s–%s' % (fact.get('low'), fact.get('high'))
                     metrics = (fact.get('historyMetrics')
                                if isinstance(fact.get('historyMetrics'), dict) else {})
+                    technical = (metrics.get('technicalIndicators')
+                                 if isinstance(metrics.get('technicalIndicators'), dict) else {})
+                    if technical.get('status') == 'ready' and (
+                            technical_analysis is None or source_id == 'market_quote'):
+                        technical_analysis = deepcopy(technical)
+                        technical_analysis['sourceId'] = source_id
+                        technical_analysis['fetchedAt'] = _text(result.get('fetchedAt'), 80)
                     observations = int(metrics.get('observations') or 0)
                     if observations >= 10:
                         detail += '；连续日 K %d 条（%s–%s）' % (
@@ -212,6 +220,8 @@ def build_result_card(item, run):
                             detail += '，相对%s %+.2f 个百分点' % (
                                 _text(relative.get('benchmarkName'), 40) or '基准',
                                 float(relative.get('excessReturnPct')))
+                        if technical.get('status') == 'ready':
+                            detail += '；均线、量能、波动及滚动高低参考位已完成本地计算'
                     highlights.append({
                         'kind': 'market', 'sourceId': source_id, 'evidenceId': evidence_id,
                         'title': '%s行情快照' % (_text(fact.get('name'), 100) or target.get('name') or target.get('code') or '标的'),
@@ -318,7 +328,7 @@ def build_result_card(item, run):
             'summary': '以下内容是可追溯事实与背景线索；系统未自动把相关性解释为因果或交易信号。',
         }
     card = {
-        'modelVersion': 'research-result-card-v2',
+        'modelVersion': 'research-result-card-v3',
         'workflowId': _text(workflow.get('id'), 180),
         'runId': _text(value.get('id'), 180),
         'generatedAt': _text(value.get('ranAt'), 80) or _iso(),
@@ -338,6 +348,7 @@ def build_result_card(item, run):
         'sources': rows,
         'readiness': readiness,
         'keyFacts': highlights[:8],
+        'technicalAnalysis': technical_analysis,
         'limitations': list(dict.fromkeys(limitations))[:8],
         'nextChecks': list(dict.fromkeys(next_checks))[:6],
         'gaps': gaps[:12],
@@ -856,7 +867,7 @@ def workflow_snapshot(items, now=None):
                            'review_note' in (item.get('outputs') or []))
             if (card_output and isinstance(latest, dict) and
                     (not isinstance(latest.get('resultCard'), dict) or
-                     latest.get('resultCard', {}).get('modelVersion') != 'research-result-card-v2')):
+                    latest.get('resultCard', {}).get('modelVersion') != 'research-result-card-v3')):
                 latest['resultCard'] = build_result_card(item, latest)
             item['latestRun'] = latest
             if len(runs) >= 2:

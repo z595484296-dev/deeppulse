@@ -1,6 +1,6 @@
 /* 深脉 DeepPulse — 策略页（情绪周期策略引擎 · 复盘与日记） */
 
-import { api } from '../api.js?v=1.42.6';
+import { api } from '../api.js?v=1.42.7';
 import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.3';
 import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.3';
 import { EMBEDDED, generateWithDeepSeek } from '../bridge.js?v=1.42.3';
@@ -1562,12 +1562,34 @@ function renderResearchWorkflows(container) {
     const readiness = card?.readiness || {};
     const readinessLabels = { insufficient: 'red', needs_review: 'amber', review_ready: 'cyan' };
     const keyFacts = card?.keyFacts || [];
+    const technical = card?.technicalAnalysis || {};
+    const metric = (value, digits = 2) => Number.isFinite(Number(value)) ? Number(value).toFixed(digits) : '--';
+    const movingAverages = technical.movingAverages || [];
+    const technicalCard = technical.status === 'ready' ? `<section class="workflow-technical" aria-label="本地技术指标">
+      <div class="workflow-technical-head"><div><b>量价与技术指标</b><span>截至 ${esc(technical.asOf || '--')} · ${Number(technical.observations || 0)} 个交易日</span></div><span class="badge cyan">本地确定性计算</span></div>
+      <div class="workflow-technical-grid">
+        <span><small>最新收盘</small><b>${metric(technical.lastClose)}</b></span>
+        ${movingAverages.map(row => `<span><small>MA${Number(row.period || 0)}</small><b>${metric(row.value)}</b><em>${Number(row.distancePct) >= 0 ? '+' : ''}${metric(row.distancePct)}%</em></span>`).join('')}
+        <span><small>RSI(14)</small><b>${metric(technical.rsi14)}</b></span>
+        <span><small>ATR(14)</small><b>${metric(technical.atr14)}</b><em>${metric(technical.atrPct)}%</em></span>
+        <span><small>量/20日均量</small><b>${metric(technical.volume?.ratioToAverage20, 3)}</b></span>
+      </div>
+      <div class="workflow-technical-detail">
+        <span><b>MACD</b>DIF ${metric(technical.macd?.dif, 4)} · DEA ${metric(technical.macd?.dea, 4)} · 柱 ${metric(technical.macd?.histogram, 4)}</span>
+        ${technical.bollinger ? `<span><b>布林(20,2)</b>下 ${metric(technical.bollinger.lower)} · 中 ${metric(technical.bollinger.middle)} · 上 ${metric(technical.bollinger.upper)}</span>` : ''}
+      </div>
+      <details class="workflow-reference-levels"><summary>查看滚动高低参考位与计算口径</summary>
+        <div>${(technical.referenceLevels || []).map(row => `<span><b>${Number(row.window || 0)}日</b>低 ${metric(row.low?.value)}（${esc(row.low?.date || '--')}） · 高 ${metric(row.high?.value)}（${esc(row.high?.date || '--')}）</span>`).join('')}</div>
+        <small>${esc(technical.boundary || '滚动高低点仅为统计参考位，不构成买卖信号。')}</small>
+      </details>
+    </section>` : '';
     const resultCard = card ? `<section class="workflow-result-card" data-readiness="${esc(readiness.status || 'legacy')}" aria-label="研究结果">
       <div class="workflow-result-head"><b>研究结果</b><span>${Number(cardSummary.usableSources || 0)}/${Number(cardSummary.selectedSources || 0)} 来源可用 · 数据时点 ${esc(formatHypothesisTime(card.generatedAt))}</span></div>
       <div class="workflow-result-answer">
         <span class="badge ${readinessLabels[readiness.status] || 'gray'}">${esc(readiness.label || '待人工判断')}</span>
         <div><h3>${esc(readiness.headline || '事实材料已收集，尚待人工判断')}</h3><p>${esc(readiness.summary || card.boundary || '')}</p></div>
       </div>
+      ${technicalCard}
       ${keyFacts.length ? `<section class="workflow-key-facts"><h4>本次确认到的事实与线索</h4><ol>${keyFacts.map(row => `<li data-kind="${esc(row.kind || 'fact')}"><div><b>${esc(row.title)}</b><span>${esc(row.detail || '')}</span></div><small>${esc(sources[row.sourceId]?.label || row.sourceId)}${row.asOf ? ` · ${esc(formatHypothesisTime(row.asOf))}` : ''}${row.kind === 'context' ? ' · 背景线索，非因果证据' : ''}${row.url ? ` · <a href="${esc(row.url)}" target="_blank" rel="noopener noreferrer">查看原文</a>` : ''}</small></li>`).join('')}</ol></section>` : '<div class="workflow-result-empty">本次没有形成可展示的事实摘要。</div>'}
       ${(card.limitations || []).length ? `<section class="workflow-result-limitations"><h4>为什么现在还不能直接下结论</h4><ul>${card.limitations.map(row => `<li>${esc(row)}</li>`).join('')}</ul></section>` : ''}
       ${(card.nextChecks || []).length ? `<section class="workflow-next-checks"><h4>下一步最值得补什么</h4><ol>${card.nextChecks.map(row => `<li>${esc(row)}</li>`).join('')}</ol></section>` : ''}

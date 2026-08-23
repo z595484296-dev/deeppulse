@@ -150,7 +150,7 @@ class ResearchWorkflowTests(unittest.TestCase):
         self.assertEqual(len(run['results']), 1)
         self.assertFalse(run['automaticConclusion'])
         self.assertEqual(run['resultCard']['reviewState'], 'waiting_for_user')
-        self.assertEqual(run['resultCard']['modelVersion'], 'research-result-card-v2')
+        self.assertEqual(run['resultCard']['modelVersion'], 'research-result-card-v3')
         self.assertEqual(run['resultCard']['keyFacts'][0]['kind'], 'official')
         self.assertFalse(run['resultCard']['automaticConclusion'])
         self.assertEqual(updated['lastRunAt'], '2026-08-21T10:00:00+08:00')
@@ -256,9 +256,18 @@ class ResearchWorkflowTests(unittest.TestCase):
         self.assertEqual(evidence['historyMetrics']['volumeCoverage'], 1.0)
         self.assertIn('relativeStrength', evidence['historyMetrics'])
         self.assertEqual(len(evidence['historyMetrics']['relativeStrength']['series']), 65)
+        technical = evidence['historyMetrics']['technicalIndicators']
+        self.assertEqual(technical['modelVersion'], 'technical-indicators-v1')
+        self.assertEqual(technical['status'], 'ready')
+        self.assertEqual([row['period'] for row in technical['movingAverages']],
+                         [5, 10, 20, 30, 60])
+        self.assertEqual([row['window'] for row in technical['referenceLevels']],
+                         [10, 20, 60])
         updated, run = record_run(item, results, NOW)
         card = run['resultCard']
         self.assertEqual(card['readiness']['status'], 'review_ready')
+        self.assertEqual(card['technicalAnalysis']['status'], 'ready')
+        self.assertEqual(card['technicalAnalysis']['sourceId'], 'market_quote')
         self.assertFalse(any('缺少连续 K 线' in row for row in card['limitations']))
         self.assertIn('连续日 K 65 条', card['keyFacts'][0]['detail'])
         self.assertIn('相对上证指数', card['keyFacts'][0]['detail'])
@@ -292,7 +301,7 @@ class ResearchWorkflowTests(unittest.TestCase):
         }]
         snapshot = workflow_snapshot([item], now=NOW)
         self.assertEqual(snapshot['items'][0]['latestRun']['resultCard']['modelVersion'],
-                         'research-result-card-v2')
+                         'research-result-card-v3')
         self.assertEqual(item['runs'][0]['resultCard']['modelVersion'],
                          'research-result-card-v1')
 

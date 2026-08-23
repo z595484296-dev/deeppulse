@@ -142,6 +142,17 @@ class AiResearchDutyServerTests(unittest.TestCase):
                 'detail': '连续日 K 90 条，成交量覆盖 100%。',
                 'asOf': '2026-08-23T15:00:00+08:00',
             })
+            workflow['runs'][-1]['resultCard']['technicalAnalysis'] = {
+                'modelVersion': 'technical-indicators-v1', 'status': 'ready',
+                'sourceId': 'official_disclosures', 'observations': 90,
+                'asOf': '20260821', 'lastClose': 62.84,
+                'movingAverages': [{'period': 20, 'value': 62.81, 'distancePct': 0.05}],
+                'referenceLevels': [{'window': 20,
+                                     'low': {'value': 52.57, 'date': '20260727'},
+                                     'high': {'value': 70.97, 'date': '20260807'}}],
+                'methods': {'referenceLevels': '最近20个交易日最低价与最高价；仅为统计参考位'},
+                'boundary': '不构成买卖信号。',
+            }
             server.save_profile({'research_workflows': [workflow]})
             calls = []
 
@@ -173,6 +184,8 @@ class AiResearchDutyServerTests(unittest.TestCase):
 
         self.assertEqual(len(calls), 1)
         self.assertIn('连续日 K 90 条，成交量覆盖 100%', calls[0][0][1]['content'])
+        self.assertIn('technical-indicators-v1', calls[0][0][1]['content'])
+        self.assertIn('62.81', calls[0][0][1]['content'])
         self.assertEqual(first['job']['status'], 'completed_draft')
         self.assertEqual(second['job']['id'], first['job']['id'])
         self.assertEqual(stored['trigger'], 'manual_answer')

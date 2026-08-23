@@ -8,7 +8,7 @@ export const EMBEDDED = (() => {
   } catch { return false; }
 })();
 
-const MIN_VERSION = '1.42.6';
+const MIN_VERSION = '1.42.7';
 const LOCAL_BASES = Array.from({ length: 10 }, (_, index) => `http://127.0.0.1:${8971 + index}`);
 let cachedBase = EMBEDDED ? null : '';
 
@@ -100,12 +100,13 @@ async function probeBase(base, signal) {
       && capabilities.research_workflows === 1
       && capabilities.research_workflow_preview === 1
       && capabilities.research_workflow_permissions === 1
-      && Number(capabilities.research_result_cards) >= 1
+      && Number(capabilities.research_result_cards) >= 3
       && capabilities.research_template_parameters === 1
       && capabilities.research_run_comparison === 1
       && capabilities.research_workflow_lineage === 1
       && capabilities.research_evidence_timeline === 1
       && capabilities.research_inline_ai_answer === 1
+      && capabilities.research_technical_indicators === 1
       && capabilities.research_watch === 1
       && capabilities.ai_research_duty === 1
       && capabilities.ai_research_job_receipts === 1
@@ -128,7 +129,7 @@ async function discoverBase() {
   try {
     const results = await Promise.all(candidates.map(base => probeBase(base, controller.signal)));
     const found = results.find(Boolean);
-    if (!found) throw new Error('没有找到兼容的深脉 1.42.6+ 本地服务');
+    if (!found) throw new Error('没有找到兼容的深脉 1.42.7+ 本地服务');
     cachedBase = found;
     return found;
   } finally {

@@ -115,7 +115,8 @@ async function probeBackend(baseUrl: string, signal: AbortSignal): Promise<strin
       && capabilities['research_workflows'] === 1
       && capabilities['research_workflow_preview'] === 1
       && capabilities['research_workflow_permissions'] === 1
-      && Number(capabilities['research_result_cards']) >= 1
+      && Number(capabilities['research_result_cards']) >= 3
+      && capabilities['research_technical_indicators'] === 1
       && capabilities['research_template_parameters'] === 1
       && capabilities['research_run_comparison'] === 1
       && capabilities['research_workflow_lineage'] === 1
