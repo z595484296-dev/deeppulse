@@ -1,18 +1,20 @@
 /* 深脉 DeepPulse — 自选页（分组 · 排序 · 批量 · 提醒） */
 
-import { api } from '../api.js?v=1.42.8';
+import { api } from '../api.js?v=2.5.14';
 import {
   loadWatch, saveWatch, removeWatch, setWatchNote,
   batchRemoveWatch, batchMoveWatch, watchGroups, bus,
-  loadAlerts, addAlert, removeAlert,
-} from '../store.js?v=1.42.3';
-import { fmtPct, fmtPrice, pctClass, esc, debounce, toast, emptyState } from '../util.js?v=1.42.3';
+  loadAlerts, applyServerAlerts,
+} from '../store.js?v=2.5.14';
+import { fmtPct, fmtPrice, pctClass, esc, debounce, toast, emptyState } from '../util.js?v=2.5.14';
 
 let built = false;
 let timer = null;
 let monitorTimer = null;
 let emCache = null;
 let alertDraft = null;    // 待填提醒的股票（表格 🔔 点击预填）
+let pendingAlertPlan = null;
+let alertActionBusy = false;
 let curGroup = '默认';     // 新添加自选的入组
 let sortKey = 'pct';      // 默认按涨跌幅降序
 let sortDir = -1;
@@ -242,7 +244,7 @@ export function init(container) {
     }
     if (btn.dataset.act === 'open') {
       document.dispatchEvent(new CustomEvent('open-quote', { detail: { code: btn.dataset.code, name: btn.dataset.name } }));
-      document.querySelector('.nav-item[data-page="market"]').click();
+      document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'market' } }));
     }
   });
 
@@ -368,31 +370,130 @@ export function init(container) {
   }
   const renderAlerts = () => {
     const list = loadAlerts();
-    if (!list.length) {
-      alertsListEl.innerHTML = '<div class="empty" style="padding:14px">暂无提醒。给自选股设定目标价，到价我会主动播报 🔔</div>';
-      return;
+    let pending = '';
+    if (pendingAlertPlan) {
+      const status = pendingAlertPlan.status || 'pending';
+      const receipt = pendingAlertPlan.receipt?.summary || pendingAlertPlan.failure || '';
+      const canUndo = status === 'executed' && pendingAlertPlan.reversible
+        && Date.parse(pendingAlertPlan.undoUntil || '') > Date.now();
+      const actions = status === 'pending'
+        ? `<button class="btn sm primary" data-alert-plan-confirm ${alertActionBusy ? 'disabled' : ''}>${alertActionBusy ? '正在核对…' : (pendingAlertPlan.action?.type === 'price_alert_remove' ? '确认删除提醒' : '确认创建提醒')}</button>
+          <button class="btn sm" data-alert-plan-cancel ${alertActionBusy ? 'disabled' : ''}>取消</button>`
+        : `${canUndo ? `<button class="btn sm" data-alert-plan-undo ${alertActionBusy ? 'disabled' : ''}>${pendingAlertPlan.action?.type === 'price_alert_remove' ? '恢复这条提醒' : '撤销这条提醒'}</button>` : ''}
+          <button class="btn sm ghost" data-alert-plan-close ${alertActionBusy ? 'disabled' : ''}>关闭</button>`;
+      pending = `<section class="alert-plan-preview ${esc(status)}" data-alert-plan="${esc(pendingAlertPlan.id)}" aria-busy="${alertActionBusy ? 'true' : 'false'}" tabindex="-1">
+        <div class="alert-plan-copy"><b>${esc(pendingAlertPlan.title || '价格提醒预览')}</b><span>${esc(receipt || pendingAlertPlan.detail || '')}</span><small>${status === 'pending' ? '确认前不会保存 · 不自动下单 · 确认后 30 分钟内可撤销' : '本机服务回执 · 不包含交易'}</small></div>
+        <div class="alert-plan-actions">${actions}</div>
+        <span class="sr-only" role="status" data-alert-plan-status>${esc(alertActionBusy ? '正在向本机服务确认' : receipt || '等待你的确认')}</span>
+      </section>`;
     }
-    alertsListEl.innerHTML = `<div class="alert-list">` + list.map(a => `
+    const listMarkup = !list.length
+      ? '<div class="empty" style="padding:14px">暂无提醒。给自选股设定目标价，到价我会主动播报 🔔</div>'
+      : `<div class="alert-list">` + list.map(a => `
       <div class="alert-item ${a.triggered ? 'triggered' : ''}">
         <span class="al-name">${esc(a.name || a.code)}</span>
         <span class="al-cond num">${a.dir === 'up' ? '上破 ≥' : '下破 ≤'} ${Number(a.price).toFixed(2)}</span>
         <span class="al-state">${a.triggered ? '✅ 已触发' : '⏳ 等待中'}</span>
         <button class="btn sm ghost" data-del-alert="${esc(a.id)}">删除</button>
       </div>`).join('') + '</div>';
+    alertsListEl.innerHTML = pending + listMarkup;
   };
-  container.querySelector('#wt-alert-add').addEventListener('click', () => {
+  container.querySelector('#wt-alert-add').addEventListener('click', async () => {
     const code = container.querySelector('#wt-alert-stock').value;
     const price = parseFloat(container.querySelector('#wt-alert-price').value);
     if (!code) { toast('先在自选里添加股票', 'err'); return; }
     if (!price || price <= 0) { toast('请填写有效的目标价', 'err'); return; }
     const w = loadWatch().find(x => x.code === code);
-    addAlert({ code, name: w ? w.name : code, dir: container.querySelector('#wt-alert-dir').value, price });
-    container.querySelector('#wt-alert-price').value = '';
-    toast(`已设提醒：${w ? w.name : code} ${container.querySelector('#wt-alert-dir').value === 'up' ? '上破' : '下破'} ${price}`);
+    const addButton = container.querySelector('#wt-alert-add');
+    addButton.disabled = true;
+    try {
+      const result = await api.previewChatActions([{
+        type: 'price_alert_create', code, name: w ? w.name : code,
+        dir: container.querySelector('#wt-alert-dir').value, price,
+      }], 'watch_page');
+      pendingAlertPlan = (result.actionPlans || [])[0] || null;
+      if (!pendingAlertPlan) throw new Error(result.rejectedActions?.[0]?.reason || '无法生成提醒预览');
+      renderAlerts();
+      alertsListEl.querySelector('[data-alert-plan-confirm]')?.focus();
+    } catch (error) {
+      toast(error.message || '提醒预览失败；没有保存任何变化', 'err');
+    } finally {
+      addButton.disabled = false;
+    }
   });
-  alertsListEl.addEventListener('click', e => {
+  alertsListEl.addEventListener('click', async e => {
+    const confirmButton = e.target.closest('[data-alert-plan-confirm]');
+    const cancelButton = e.target.closest('[data-alert-plan-cancel]');
+    const undoButton = e.target.closest('[data-alert-plan-undo]');
+    const closeButton = e.target.closest('[data-alert-plan-close]');
+    if (closeButton && !alertActionBusy) {
+      pendingAlertPlan = null;
+      renderAlerts();
+      container.querySelector('#wt-alert-price')?.focus();
+      return;
+    }
+    if ((confirmButton || cancelButton || undoButton) && pendingAlertPlan && !alertActionBusy) {
+      const plan = pendingAlertPlan;
+      alertActionBusy = true;
+      renderAlerts();
+      try {
+        const action = confirmButton ? 'confirm' : undoButton ? 'undo' : 'dismiss';
+        const result = await api.mutateChatAction(action, plan.id);
+        if (Array.isArray(result.alerts)) applyServerAlerts(result.alerts);
+        pendingAlertPlan = action === 'dismiss' ? null : { ...(result.plan || plan), receipt: result.receipt || null };
+        if (confirmButton && plan.action?.type === 'price_alert_create') {
+          container.querySelector('#wt-alert-price').value = '';
+        }
+        toast(result.receipt?.summary || (confirmButton ? '价格提醒已保存' : undoButton ? '提醒变化已撤销' : '已取消；没有保存变化'), 'ok');
+      } catch (error) {
+        try {
+          const status = await api.chatActionStatus([plan.id]);
+          const actual = (status.plans || [])[0];
+          if (['executed', 'undone'].includes(actual?.status)) {
+            pendingAlertPlan = actual;
+            try {
+              const profile = await api.profile();
+              applyServerAlerts(profile?.data?.alerts || []);
+              toast(actual.receipt?.summary || '已从本机回执恢复提醒状态', 'ok');
+            } catch {
+              toast('操作已完成，提醒列表暂未同步；稍后刷新即可恢复。', 'warn');
+            }
+          } else if (actual?.status === 'dismissed') {
+            pendingAlertPlan = null;
+            toast(actual.receipt?.summary || '行动单已取消；没有保存变化', 'ok');
+          } else {
+            pendingAlertPlan = actual || plan;
+            toast(actual?.failure || error.message || '操作失败；没有显示为已保存', 'err');
+          }
+        } catch {
+          pendingAlertPlan = plan;
+          toast(error.message || '暂时无法确认结果；输入内容仍保留', 'err');
+        }
+      } finally {
+        alertActionBusy = false;
+        renderAlerts();
+        (pendingAlertPlan
+          ? alertsListEl.querySelector('[data-alert-plan-undo], [data-alert-plan-close], [data-alert-plan-confirm]')
+          : container.querySelector('#wt-alert-price'))?.focus();
+      }
+      return;
+    }
     const b = e.target.closest('[data-del-alert]');
-    if (b) removeAlert(b.dataset.delAlert);
+    if (b && !alertActionBusy) {
+      b.disabled = true;
+      try {
+        const result = await api.previewChatActions([{
+          type: 'price_alert_remove', alertId: b.dataset.delAlert,
+        }], 'watch_page');
+        pendingAlertPlan = (result.actionPlans || [])[0] || null;
+        if (!pendingAlertPlan) throw new Error(result.rejectedActions?.[0]?.reason || '无法生成删除预览');
+        renderAlerts();
+        alertsListEl.querySelector('[data-alert-plan-confirm]')?.focus();
+      } catch (error) {
+        toast(error.message || '删除预览失败；提醒仍然保留', 'err');
+        b.disabled = false;
+      }
+    }
   });
   bus.addEventListener('alerts', renderAlerts);
   bus.addEventListener('watch', () => {

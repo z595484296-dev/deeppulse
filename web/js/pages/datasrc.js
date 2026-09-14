@@ -1,8 +1,8 @@
 /* 深脉 DeepPulse — 数据源页 */
 
-import { api } from '../api.js?v=1.42.8';
-import { esc, toast, downloadText } from '../util.js?v=1.42.3';
-import { state } from '../store.js?v=1.42.3';
+import { api } from '../api.js?v=2.5.14';
+import { esc, toast, downloadText } from '../util.js?v=2.5.14';
+import { state } from '../store.js?v=2.5.14';
 
 let built = false;
 
@@ -272,6 +272,7 @@ export function init(container) {
 }
 
 const STATUS_LABELS = {
+  waiting: '等待 QMT 输出', invalid: 'QMT 输出无效', stale: '信号已陈旧',
   ok: '最近访问成功', degraded: '访问降级', reference: '官方查验入口',
   unobserved: '本次尚未访问', not_installed: '未安装', not_running: '客户端未启动',
   unavailable: '本地服务不可用', unsupported: '当前系统不支持', disabled: '已关闭',

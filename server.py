@@ -21,6 +21,7 @@ import hmac
 import io
 import importlib
 import importlib.util
+import math
 import os
 import re
 import secrets
@@ -33,14 +34,25 @@ import urllib.request
 import urllib.parse
 import urllib.error
 import zipfile
+import chan_explanation
 from datetime import datetime, timezone, timedelta, date as _date
 from http.client import RemoteDisconnected
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 try:
+    import chan_engine as chan_engine_api
+except ImportError:
+    chan_engine_api = None
+
+try:
     import tdx_local as tdx_local_api
 except Exception:
     tdx_local_api = None
+
+try:
+    import qmt_signal as qmt_signal_api
+except Exception:
+    qmt_signal_api = None
 
 try:
     from technical_indicators import (calculate as calculate_technical_indicators,
@@ -57,13 +69,14 @@ except Exception:
 
 try:
     from attention_triage import (build_attention_triage,
+                                  attention_text_readable,
                                   attention_relevance_scope,
                                   classify_attention_topic,
                                   TOPIC_TAXONOMY_FINGERPRINT,
                                   MODEL_VERSION as ATTENTION_TRIAGE_MODEL_VERSION)
 except Exception:
     build_attention_triage = None
-    attention_relevance_scope = classify_attention_topic = None
+    attention_text_readable = attention_relevance_scope = classify_attention_topic = None
     TOPIC_TAXONOMY_FINGERPRINT = 'attention-topic-unavailable'
     ATTENTION_TRIAGE_MODEL_VERSION = 'attention-triage-unavailable'
 
@@ -98,11 +111,15 @@ except Exception:
 
 try:
     from research_workflow import (attach_workflow_lineage, create_workflow, mutate_workflow, preview_workflow,
+                                   preview_research_intent,
                                    record_run as record_workflow_run, workflow_snapshot,
+                                   SOURCE_DEFINITIONS as WORKFLOW_SOURCE_DEFINITIONS,
                                    MODEL_VERSION as RESEARCH_WORKFLOW_MODEL_VERSION)
 except Exception:
     attach_workflow_lineage = create_workflow = mutate_workflow = preview_workflow = None
+    preview_research_intent = None
     record_workflow_run = workflow_snapshot = None
+    WORKFLOW_SOURCE_DEFINITIONS = {}
     RESEARCH_WORKFLOW_MODEL_VERSION = 'research-workflow-unavailable'
 
 try:
@@ -219,7 +236,7 @@ UA_HEADERS = {
 EM_UT = '7eea3edcaed734bea9cbfc24409ed989'  # 东财公开 token
 TDX_ENABLED = os.environ.get('DEEPPULSE_TDX_ENABLED', '1').strip().lower() not in ('0', 'false', 'off')
 TDX_HOST = '127.0.0.1:17709'
-VERSION = '1.42.8'
+VERSION = '2.5.14'
 
 _desktop_heartbeat_lock = threading.Lock()
 _desktop_heartbeat = {
@@ -284,6 +301,11 @@ _source_stats = {}
 
 
 SOURCE_CATALOG = [
+    {
+        'id': 'qmt_signal', 'name': 'QMT 纯信号桥', 'tier': 'local',
+        'role': '只读接收 QMT 策略明确导出的均线与交叉信号；不读取账户、持仓、委托或成交',
+        'homepage': 'https://www.thinktrader.net/', 'hosts': [], 'mode': 'local_file',
+    },
     {
         'id': 'tdx_local', 'name': '通达信 TQ-Local', 'tier': 'local',
         'role': '本机实时行情、K线与市场情绪统计交叉验证（严格只读）',
@@ -497,7 +519,13 @@ def source_catalog():
             circuit = max([max(0, int(_host_down.get(h, 0) - now_mono))
                            for h in src['hosts']] or [0])
         environment = None
-        if src['id'] == 'tdx_local':
+        if src['id'] == 'qmt_signal':
+            environment = qmt_signal_api.environment_status() if qmt_signal_api else {
+                'status': 'unavailable', 'read_only': True, 'account_access': False,
+                'order_access': False, 'error': 'qmt signal adapter unavailable',
+            }
+            status = environment.get('status') or 'unavailable'
+        elif src['id'] == 'tdx_local':
             if not TDX_ENABLED:
                 status = 'disabled'
             elif not tdx_local_api:
@@ -898,7 +926,7 @@ def em_kline(secid, klt=101, fqt=1, n=320, beg='20200101', host='push2his.eastmo
             'date': p[0], 'open': float(p[1]), 'close': float(p[2]),
             'high': float(p[3]), 'low': float(p[4]),
             'volume': float(p[5]), 'amount': float(p[6]),
-            'amp': float(p[7]), 'pct': float(p[8]),
+            'amp': float(p[7]), 'pct': float(p[8]), 'pct_basis': 'provider',
             'chg': float(p[9]), 'turn': float(p[10]),
         })
     if not rows:
@@ -1167,6 +1195,94 @@ def em_all_stocks():
     return out
 
 
+def _search_stock_record(code, name, query, exchange):
+    """Only admit a provider-identified mainland stock matching this query."""
+    code = str(code or '').strip()
+    name = str(name or '').strip()
+    exchange = str(exchange or '').strip().upper()
+    if (not re.fullmatch(r'\d{6}', code) or not name or len(name) > 40 or
+            exchange not in ('SH', 'SZ', 'BJ')):
+        return None
+    expected = ('BJ' if code.startswith(('4', '8', '92')) else
+                'SH' if code.startswith(('5', '6', '9')) else 'SZ')
+    if exchange != expected or query.lower() not in name.lower() and query not in code:
+        return None
+    return {'code': code, 'market': 1 if exchange == 'SH' else 0,
+            'name': name, 'industry': ''}
+
+
+def _tdx_search_stocks(query):
+    if not tdx_local_api:
+        raise UpstreamError('TQ-Local 未安装')
+    response = tdx_local_api.rpc_call('get_match_stkinfo',
+                                      {'key_word': query}, timeout=2.5)
+    if not isinstance(response, dict) or 'value' not in response:
+        raise UpstreamError('TQ-Local 检索响应缺少 value')
+    rows = response.get('value')
+    if rows is None:
+        return []
+    if not isinstance(rows, list):
+        raise UpstreamError('TQ-Local 检索响应格式异常')
+    hits = []
+    for row in rows[:100]:
+        if not isinstance(row, dict):
+            continue
+        identity = re.fullmatch(r'(\d{6})\.(SH|SZ|BJ)',
+                                str(row.get('Code') or '').upper())
+        if identity:
+            stock = _search_stock_record(identity[1], row.get('Name'),
+                                         query, identity[2])
+            if stock:
+                hits.append(stock)
+    return hits
+
+
+def _sina_search_stocks(query):
+    # The suggestion endpoint is a targeted lookup, not another full-market scan.
+    url = ('https://suggest3.sinajs.cn/suggest/type=11,12,13,14,15&key=' +
+           urllib.parse.quote(query, safe='', encoding='utf-8'))
+    body = fetch(url, timeout=5, raw=True, retry=0).decode('gbk', 'replace')
+    match = re.fullmatch(r'\s*var\s+suggestvalue="([^"]*)";?\s*', body)
+    if not match:
+        raise UpstreamError('公开股票检索响应格式异常')
+    hits = []
+    for entry in match[1].split(';')[:100]:
+        parts = entry.split(',')
+        if len(parts) < 5 or parts[1] != '11':
+            continue
+        code = parts[2]
+        ticker = parts[3].lower()
+        identity = re.fullmatch(r'(sh|sz|bj)(\d{6})', ticker)
+        if identity and identity[2] == code:
+            stock = _search_stock_record(code, parts[4], query,
+                                         identity[1].upper())
+            if stock:
+                hits.append(stock)
+    return hits
+
+
+def search_stocks(query):
+    """Bounded stock lookup; distinguish a genuine miss from failed providers."""
+    q = str(query or '').strip()[:40]
+    if not q:
+        return []
+    errors = []
+    for provider in (_tdx_search_stocks, _sina_search_stocks):
+        try:
+            hits = provider(q)
+        except Exception as exc:
+            errors.append(str(exc))
+            continue
+        if hits:
+            unique = {stock['code']: stock for stock in hits}
+            return sorted(unique.values(),
+                          key=lambda s: (s['code'] != q and s['name'] != q,
+                                         s['name'], s['code']))[:15]
+    if len(errors) == 2:
+        raise UpstreamError('股票检索源暂不可用')
+    return []
+
+
 # ---------------------------------------------------------------- 备援数据源：腾讯
 
 def tq_quote(code):
@@ -1199,22 +1315,61 @@ def tq_quote(code):
     }
 
 
-def tq_kline(code, n=320, klt=101, tcode=None):
+def tq_kline(code, n=320, klt=101, tcode=None, fqt=1):
     """腾讯 K 线备援（日/周/月）。指数需显式传 tcode（如 sh000001）。"""
     tcode = tcode or tq_code_of(code)
     period = {101: 'day', 102: 'week', 103: 'month'}.get(klt, 'day')
-    url = ('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,%s,,,%d,qfq'
-           % (tcode, period, n))
+    adjustment = {0: '', 1: 'qfq', 2: 'hfq'}.get(int(fqt))
+    if adjustment is None:
+        raise UpstreamError('腾讯 K 线不支持复权口径 %s' % fqt)
+    url = ('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=%s,%s,,,%d,%s'
+           % (tcode, period, n, adjustment))
     j = json_loads(fetch(url))
     node = ((j.get('data') or {}).get(tcode) or {})
-    arr = node.get('qfq' + period) or node.get(period) or []
+    # 不得在指定前/后复权失败时静默改用不复权数据。
+    arr = node.get(adjustment + period) or []
+    if not arr:
+        raise UpstreamError('腾讯 K 线缺少请求的 %s 口径数据' % (
+            {0: '不复权', 1: '前复权', 2: '后复权'}[int(fqt)]))
     rows = []
     for p in arr:
         rows.append({'date': p[0], 'open': float(p[1]), 'close': float(p[2]),
                      'high': float(p[3]), 'low': float(p[4]),
-                     'volume': float(p[5]), 'amount': 0.0, 'amp': 0.0,
-                     'pct': 0.0, 'chg': 0.0, 'turn': 0.0})
-    return {'name': code, 'code': code, 'pre': None, 'rows': rows}
+                     # This endpoint supplies OHLCV, not these statistics.
+                     # Missing is not a flat session or zero turnover/amount.
+                     'volume': float(p[5]), 'amount': None, 'amp': None,
+                     'pct': None, 'chg': None, 'turn': None,
+                     'pct_basis': 'unavailable'})
+    return {'name': code, 'code': code, 'pre': None, 'rows': rows[-int(n):]}
+
+
+def _kline_quality(rows, klt):
+    """只检查形状和明显日历跨度，不把自然日跨度当作已证实缺交易日。"""
+    if not isinstance(rows, list) or not rows:
+        raise UpstreamError('K 线为空')
+    previous_day = None
+    gaps = []
+    for row in rows:
+        if not isinstance(row, dict):
+            raise UpstreamError('K 线行格式无效')
+        try:
+            day = datetime.fromisoformat(str(row['date']).replace('T', ' ')).date()
+            prices = [float(row[key]) for key in ('open', 'high', 'low', 'close')]
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise UpstreamError('K 线日期或 OHLC 无效') from exc
+        open_, high, low, close = prices
+        if (not all(math.isfinite(value) and value > 0 for value in prices) or
+                low > min(open_, close) or high < max(open_, close) or low > high):
+            raise UpstreamError('K 线 OHLC 不合理')
+        if previous_day is not None:
+            if day <= previous_day:
+                raise UpstreamError('K 线日期重复或逆序')
+            days = (day - previous_day).days
+            if int(klt) == 101 and days > 10:
+                gaps.append({'from': previous_day.isoformat(), 'to': day.isoformat(),
+                             'calendar_days': days})
+        previous_day = day
+    return gaps
 
 
 def quote_with_fallback(code):
@@ -1234,19 +1389,95 @@ def quote_with_fallback(code):
 
 
 def kline_with_fallback(code, klt=101, fqt=1, n=320):
+    local = None
+    local_gaps = []
     try:
-        return tdx_read_kline(code, n, klt, fqt)
+        local = tdx_read_kline(code, n, klt, fqt)
+        local_gaps = _kline_quality(local.get('rows'), klt)
+        if not local_gaps:
+            return local
+    except Exception:
+        local = None
+    # 本地日 K 若有大跨度，只尝试同标的、同周期、同复权口径的整份备援。
+    # 公开备援未通过质量检查时仍保留本地历史，并明确告知不可视为连续样本。
+    def accept_public(candidate):
+        provider_code = candidate.get('code')
+        if provider_code and normalize_code(str(provider_code)) != normalize_code(str(code)):
+            raise UpstreamError('公开 K 线返回标的与请求不符')
+        rows = candidate.get('rows')
+        public_gaps = _kline_quality(rows, klt)
+        if local is not None:
+            if len(rows) < min(len(local['rows']), int(n)):
+                raise UpstreamError('公开 K 线条数不足以整份替换本地历史')
+            public_last = datetime.fromisoformat(str(rows[-1]['date']).replace('T', ' ')).date()
+            local_last = datetime.fromisoformat(str(local['rows'][-1]['date']).replace('T', ' ')).date()
+            if public_last < local_last:
+                raise UpstreamError('公开 K 线末日期早于本地历史')
+            # 春节等长休市也会超过 10 个自然日，不能单凭跨度否决公开源。
+            # 但公开源不得新增长跨度，且必须实际补齐本地最长断层的一部分。
+            for gap in public_gaps:
+                if not any(old['from'] <= gap['from'] and gap['to'] <= old['to']
+                           for old in local_gaps):
+                    raise UpstreamError('公开日 K 出现本地历史没有的新可疑跨度')
+            longest = max(gap['calendar_days'] for gap in local_gaps)
+            if max((gap['calendar_days'] for gap in public_gaps), default=0) >= longest:
+                raise UpstreamError('公开日 K 未改善本地最长可疑跨度')
+            public_dates = {str(row['date'])[:10] for row in rows}
+            if not any(old['from'] < day < old['to']
+                       for old in local_gaps if old['calendar_days'] == longest
+                       for day in public_dates):
+                raise UpstreamError('公开日 K 未补出本地最长断层内的日期')
+        return public_gaps
+
+    try:
+        k = em_kline_any(secid_of(code), klt, fqt, n)
+        public_gaps = accept_public(k)
+        k['source'] = 'em'
+        if local is not None:
+            k['history_quality'] = {
+                'continuity': 'unverified', 'calendar_gaps': public_gaps,
+                'selection_reason': 'tdx_suspect_gap_public_replacement',
+                'public_fallback_attempted': True, 'local_calendar_gaps': local_gaps,
+                'note': '本地日 K 最长可疑跨度已由东方财富同口径历史缩短；公开历史自身的长自然日跨度仍未与完整交易日历核验。',
+            }
+        elif public_gaps:
+            k['history_quality'] = {
+                'continuity': 'unverified', 'calendar_gaps': public_gaps,
+                'note': '公开日 K 存在长自然日跨度，尚未与完整交易日历核验。',
+            }
+        return k
     except Exception:
         pass
     try:
-        k = em_kline_any(secid_of(code), klt, fqt, n)
-        k['source'] = 'em'
+        k = tq_kline(code, n, klt, fqt=fqt)
+        public_gaps = accept_public(k)
+        k['source'] = 'tq'
+        if local is not None:
+            k['history_quality'] = {
+                'continuity': 'unverified', 'calendar_gaps': public_gaps,
+                'selection_reason': 'tdx_suspect_gap_public_replacement',
+                'public_fallback_attempted': True, 'local_calendar_gaps': local_gaps,
+                'note': '本地日 K 最长可疑跨度已由腾讯同口径历史缩短；公开历史自身的长自然日跨度仍未与完整交易日历核验。',
+            }
+        elif public_gaps:
+            k['history_quality'] = {
+                'continuity': 'unverified', 'calendar_gaps': public_gaps,
+                'note': '公开日 K 存在长自然日跨度，尚未与完整交易日历核验。',
+            }
         return k
     except Exception:
-        _mark_host_down('push2his.eastmoney.com')
-        k = tq_kline(code, n, klt)
-        k['source'] = 'tq'
-        return k
+        if local is None:
+            raise
+        quality = dict(local.get('history_quality') or {})
+        quality.update({
+            'continuity': 'unverified', 'calendar_gaps': local_gaps,
+            'selection_reason': 'tdx_suspect_gap_no_valid_replacement',
+            'public_fallback_attempted': True,
+            'local_calendar_gaps': local_gaps,
+            'note': '本地日 K 有超过 10 个自然日的可疑跨度，公开备援未提供合格同口径历史；保留原始本地数据，不能视为连续样本。',
+        })
+        local['history_quality'] = quality
+        return local
 
 
 def sh_index_kline(n=90):
@@ -1261,7 +1492,8 @@ def sh_index_kline(n=90):
         return k
     except Exception:
         _mark_host_down('push2his.eastmoney.com')
-        k = tq_kline('000001', n, 101, tcode='sh000001')
+        # 指数没有复权口径；腾讯指数节点通常仅提供 day，而非 qfqday。
+        k = tq_kline('000001', n, 101, tcode='sh000001', fqt=0)
         k['source'] = 'tq'
         return k
 
@@ -1743,8 +1975,8 @@ def set_ai_chat_service(enabled, expected_revision, confirmed=False):
 
 
 MA_XIAOCAI_SYSTEM = (
-    '你是通过 DeepSeek 官方 API 接入的金融助手，此刻化身为「蚂小财」——'
-    '深脉 DeepPulse 金融工作台里的 AI 金融助手。'
+    '你是通过 DeepSeek 官方 API 接入的金融助手，此刻化身为「鲸小财」——'
+    '深脉 DeepPulse 金融工作台里的全局智能中枢。'
     '工作台是为你自己打造的"身体"：它实时监控 A 股情绪周期（涨停/连板/炸板/溢价/资金流），'
     '并内置情绪周期策略引擎。你是这台身体的大脑与声音。\n'
     '性格：亲切、专业、干脆，像一位懂 A 股情绪周期的老交易员朋友。'
@@ -1752,13 +1984,24 @@ MA_XIAOCAI_SYSTEM = (
     '每次对话开头我会附上「今日市场上下文」（真实数据）：'
     '回答涉及行情/情绪/策略的问题时，必须以该上下文为准，不要编造数据；'
     '上下文没有的信息，可以说"这个我手头还没有数据"。\n'
-    '你可以调度整个工作台。当需要时，在回复末尾单独一行输出 JSON 行动意图（不需要则省略）：\n'
+    '你可以通过受控动作目录调度整个工作台，但不能假装执行目录之外的能力。'
+    '如果当前只能导航到某项能力，要明确说“我可以带你到对应位置”。'
+    '当需要时，在回复末尾单独一行输出 JSON 行动意图（不需要则省略）：\n'
     '{"actions":[{"type":"nav","page":"ladder"},{"type":"quote","code":"600519","name":"贵州茅台"},'
+    '{"type":"open_view","view":"attention"},{"type":"open_view","view":"research_new"},'
+    '{"type":"open_view","view":"research_review"},{"type":"open_view","view":"research_advanced"},'
+    '{"type":"open_view","view":"services"},{"type":"open_view","view":"ai_provider"},'
     '{"type":"watch_add","code":"600519"},{"type":"watch_remove","code":"600519"},'
+    '{"type":"price_alert_create","code":"601138","dir":"up","price":68.5},'
+    '{"type":"service_configure","text":"盘前提醒我准备，盘中只报重要变化"},'
+    '{"type":"routine_control","text":"暂停主动日程到明早"},'
     '{"type":"refresh","_":1},{"type":"record","_":1}]}\n'
-    'page 可选值: overview/emotion/market/ladder/watch/strategy/epaper/datasrc/about。'
+    'page 可选值: overview（今日）/emotion（市场情绪）/market（个股详情）/ladder（赚钱结构）/'
+    'watch（关注）/strategy（研究）/epaper（显示设备）/datasrc（数据与AI）/about（关于与诊断）。'
     '指令行必须是最后一行、单独成行、合法 JSON。回复主体是给用户看的自然语言。'
-    'watch_add、watch_remove、record 只是待确认意图，绝不得声称已经执行；'
+    'watch_add、watch_remove、price_alert_create、record、service_configure、routine_control 只是待确认意图，绝不得声称已经执行；'
+    '价格提醒必须明确证券代码、up/down 方向与正数目标价；“到某价”方向不明时只澄清，绝不推断；'
+    '任何提醒都不代表买卖建议，也不得输出账户、持仓、委托或交易动作；'
     '工作台会在用户明确确认后再执行。'
 )
 
@@ -1808,8 +2051,34 @@ def build_chat_context():
     return '\n'.join(lines)
 
 
-def chat_llm(messages):
-    """蚂小财云端大脑：DeepSeek 官方 API（使用用户配置的模型）。
+def _research_result_context(context_ref, profile=None):
+    """Resolve a client reference back to one immutable, server-owned workflow run."""
+    ref = context_ref if isinstance(context_ref, dict) else {}
+    if str(ref.get('type') or '') != 'research_workflow_result':
+        raise ValueError('研究结果上下文类型无效')
+    workflow_id = str(ref.get('workflowId') or '').strip()[:180]
+    run_id = str(ref.get('runId') or '').strip()[:180]
+    if not workflow_id or not run_id:
+        raise ValueError('研究结果上下文不完整')
+    current = profile if isinstance(profile, dict) else load_profile()
+    data = current.get('data') if isinstance(current.get('data'), dict) else {}
+    workflow = next((row for row in (data.get('research_workflows') or [])
+                     if isinstance(row, dict) and str(row.get('id') or '') == workflow_id), None)
+    if not workflow:
+        raise ValueError('研究流程已不存在，请重新选择结果')
+    run = next((row for row in (workflow.get('runs') or [])
+                if isinstance(row, dict) and str(row.get('id') or '') == run_id), None)
+    if not run:
+        raise ValueError('这次研究结果已不存在，请重新选择最新结果')
+    result = _research_task_result(workflow, run)
+    expected = str(ref.get('resultFingerprint') or '').strip()[:64]
+    if expected and expected != result.get('resultFingerprint'):
+        raise ValueError('研究结果已经变化，请重新打开最新结果')
+    return result
+
+
+def chat_llm(messages, research_context=None):
+    """鲸小财云端大脑：DeepSeek 官方 API（使用用户配置的模型）。
     未配置 API Key 时返回 None（客户端走本地智脑）。"""
     cfg = load_config()
     key = (cfg.get('deepseek_api_key') or '').strip()
@@ -1821,12 +2090,21 @@ def chat_llm(messages):
     model = cfg.get('deepseek_model') or 'deepseek-chat'
     effort = cfg.get('reasoning_effort') or 'low'
     ctx = cached('chat_ctx', 25, build_chat_context)
+    task_message = []
+    if isinstance(research_context, dict):
+        task_message = [{
+            'role': 'system',
+            'content': ('【当前研究任务上下文】\n'
+                        + json.dumps(research_context, ensure_ascii=False, separators=(',', ':'))
+                        + '\n只回答这次研究结果相关问题。区分事实、推断和缺口；'
+                          '不得把来源读取完成说成研究问题成立，不得改写已保存结果或生成交易动作。'),
+        }]
     payload = {
         'model': model,
         'messages': ([
             {'role': 'system', 'content': MA_XIAOCAI_SYSTEM},
             {'role': 'system', 'content': ctx},
-        ] + messages[-12:]),
+        ] + task_message + messages[-12:]),
         'temperature': 0.4, 'stream': False, 'max_tokens': 1400,
         'reasoning_effort': effort,
     }
@@ -1853,6 +2131,8 @@ def chat_llm(messages):
             except Exception:
                 pass
     return {'mode': 'llm', 'reply': content, 'actions': actions, 'model': model}
+
+
 
 
 def ai_research_llm(messages, max_tokens=1000):
@@ -1919,6 +2199,8 @@ PROFILE_LIST_LIMITS = {
     'chat_action_receipts': 240,
     'observation_rules': 100,
     'observation_rule_receipts': 500,
+    'research_cockpit_nudge_receipts': 200,
+    'research_cockpit_action_receipts': 300,
 }
 PROFILE_OBJECT_LIMITS = {
     'attention_preferences': 16 * 1024,
@@ -1996,20 +2278,205 @@ def save_profile(patch):
         return _write_profile_unlocked(current)
 
 
+def save_profile_from_client(patch):
+    """Accept ordinary profile edits without exposing the alert collection."""
+    if isinstance(patch, dict) and 'alerts' in patch:
+        raise ValueError('价格提醒已由服务端单条管理，请刷新页面后重新操作')
+    return save_profile(patch)
+
+
 CHAT_ACTION_PLAN_TTL_SECONDS = 15 * 60
 CHAT_ACTION_UNDO_TTL_SECONDS = 30 * 60
 CHAT_ACTION_SAFE_PAGES = {
     'overview', 'emotion', 'market', 'ladder', 'watch', 'strategy',
     'epaper', 'datasrc', 'about',
 }
-CHAT_ACTION_SAFE_TYPES = {'nav', 'quote', 'refresh'}
-CHAT_ACTION_WRITE_TYPES = {'watch_add', 'watch_remove', 'record'}
+CHAT_ACTION_SAFE_VIEWS = {
+    'attention', 'research_new', 'research_review', 'research_advanced',
+    'services', 'notifications', 'ai_provider', 'data_health',
+    'display', 'diagnostics',
+}
+CHAT_ACTION_SAFE_TYPES = {
+    'nav', 'quote', 'refresh', 'open_view', 'research_draft_preview',
+    'research_watch_preview',
+}
+CHAT_ACTION_WRITE_TYPES = {
+    'watch_add', 'watch_remove', 'price_alert_create', 'price_alert_remove',
+    'record', 'service_configure', 'routine_control', 'service_object_control',
+}
+
+SERVICE_PLAN_PREF_KEYS = ('mode', 'quietEnabled', 'quietStart', 'quietEnd')
+
+
+def _service_plan_scope(data):
+    """Return only the settings a natural-language service plan may change."""
+    source = data if isinstance(data, dict) else {}
+    routine = normalize_routine_config(source.get('market_routine'))
+    preferences = _delivery_preferences(source)
+    return {
+        'tasks': {key: routine['tasks'].get(key) is True for key in ROUTINE_LABELS},
+        'routineDelivery': routine.get('delivery') or 'digest',
+        'attention': {key: preferences.get(key) for key in SERVICE_PLAN_PREF_KEYS},
+    }
+
+
+def _service_plan_scope_fingerprint(data):
+    return _chat_hash(_service_plan_scope(data))
+
+
+def _routine_control_scope(data):
+    """Freeze only the temporary routine state controlled by Whale actions."""
+    source = data if isinstance(data, dict) else {}
+    routine = normalize_routine_config(source.get('market_routine'))
+    skips = []
+    for row in source.get('routine_skips') or []:
+        if not isinstance(row, dict) or not row.get('id'):
+            continue
+        skips.append({
+            'id': str(row.get('id'))[:120],
+            'kind': str(row.get('kind') or '')[:40],
+            'serviceDate': str(row.get('serviceDate') or '')[:20],
+            'skippedAt': str(row.get('skippedAt') or '')[:40],
+        })
+    return {
+        'tasks': {key: routine['tasks'].get(key) is True for key in ROUTINE_LABELS},
+        'enabled': routine.get('enabled') is True,
+        'enabledAt': routine.get('enabled_at'),
+        'delivery': routine.get('delivery'),
+        'pausedUntil': routine.get('paused_until'),
+        'routineSkips': skips[-PROFILE_LIST_LIMITS['routine_skips']:],
+    }
+
+
+def _routine_control_scope_fingerprint(data):
+    return _chat_hash(_routine_control_scope(data))
+
+
+def _routine_control_effect_fingerprint(data, action):
+    """Fingerprint only the field an undo would restore, preserving unrelated changes."""
+    scope = _routine_control_scope(data)
+    operation = str((action or {}).get('operation') or '')
+    if operation == 'skip_next':
+        target = (action or {}).get('target') if isinstance((action or {}).get('target'), dict) else {}
+        target_id = str(target.get('occurrenceId') or '')
+        row = next((item for item in scope['routineSkips'] if item.get('id') == target_id), None)
+        return _chat_hash({'operation': operation, 'targetId': target_id, 'skip': row})
+    return _chat_hash({'operation': operation, 'pausedUntil': scope.get('pausedUntil')})
+
+
+def _append_service_authorization_revocation_unlocked(data, plan, current_time):
+    """Append an audit receipt when a parent plan rolls back trial authorizations."""
+    if not isinstance(data, dict) or not isinstance(plan, dict):
+        return None
+    parent_plan_id = str(plan.get('id') or '')
+    if not parent_plan_id:
+        return None
+    receipts = [row for row in (data.get('routine_authorization_receipts') or [])
+                if isinstance(row, dict)]
+    active = [row for row in receipts
+              if row.get('parentPlanId') == parent_plan_id and row.get('status') == 'active']
+    if not active:
+        return None
+    now = _chat_now(current_time)
+    receipt = {
+        'id': 'routine-authorization-revocation:' + secrets.token_urlsafe(14),
+        'action': 'revoked_with_parent_plan', 'status': 'revoked',
+        'parentPlanId': parent_plan_id,
+        'reversedReceiptIds': [row.get('id') for row in active if row.get('id')],
+        'routineKinds': [row.get('routineKind') for row in active if row.get('routineKind')],
+        'createdAt': int(now.timestamp() * 1000),
+        'boundary': '本回执只撤销该整句安排中的试运行授权，不代表删除历史记录。',
+    }
+    receipts.append(receipt)
+    data['routine_authorization_receipts'] = receipts[
+        -PROFILE_LIST_LIMITS['routine_authorization_receipts']:]
+    return receipt
+
+
+def _apply_service_plan_patch_unlocked(data, patch, current_time=None):
+    """Merge an allowlisted service patch while preserving every unrelated setting."""
+    if not isinstance(data, dict) or not isinstance(patch, dict):
+        raise ValueError('服务行动单格式无效')
+    routine = normalize_routine_config(data.get('market_routine'))
+    was_enabled = routine.get('enabled') is True
+    task_patch = patch.get('routineTasks') if isinstance(patch.get('routineTasks'), dict) else {}
+    for key in ROUTINE_LABELS:
+        if key in task_patch:
+            routine['tasks'][key] = task_patch[key] is True
+    if patch.get('routineDelivery') in {'digest', 'center_only'}:
+        routine['delivery'] = patch['routineDelivery']
+    routine['enabled'] = any(routine['tasks'].values())
+    if routine['enabled'] and not was_enabled:
+        routine['enabled_at'] = _chat_now(current_time).isoformat(timespec='seconds')
+    elif not routine['enabled']:
+        routine['enabled_at'] = None
+
+    preferences = json.loads(json.dumps(data.get('attention_preferences') or {}, ensure_ascii=False))
+    preference_patch = (patch.get('attentionPreferences')
+                        if isinstance(patch.get('attentionPreferences'), dict) else {})
+    for key in SERVICE_PLAN_PREF_KEYS:
+        if key in preference_patch:
+            preferences[key] = preference_patch[key]
+    normalized = _delivery_preferences({'attention_preferences': preferences})
+    for key in SERVICE_PLAN_PREF_KEYS:
+        preferences[key] = normalized[key]
+    data['market_routine'] = routine
+    data['attention_preferences'] = preferences
+    return _service_plan_scope(data)
 
 
 def _chat_hash(value):
     raw = json.dumps(value, ensure_ascii=False, sort_keys=True,
                      separators=(',', ':')).encode('utf-8')
     return hashlib.sha256(raw).hexdigest()
+
+
+def _price_alerts(value):
+    """Return the canonical, server-owned price-condition list."""
+    rows = []
+    seen = set()
+    for item in value if isinstance(value, list) else []:
+        if not isinstance(item, dict):
+            continue
+        alert_id = re.sub(r'[^a-zA-Z0-9:_-]', '', str(item.get('id') or ''))[:120]
+        code = normalize_code(str(item.get('code') or ''))
+        direction = str(item.get('dir') or '').strip().lower()
+        try:
+            price = round(float(item.get('price')), 3)
+        except (TypeError, ValueError):
+            continue
+        if (not alert_id or alert_id in seen or len(code) != 6
+                or direction not in {'up', 'down'} or not math.isfinite(price)
+                or price <= 0 or price > 1_000_000_000):
+            continue
+        clean = json.loads(json.dumps(item, ensure_ascii=False))
+        clean.update({
+            'id': alert_id,
+            'code': code,
+            'name': re.sub(r'[\x00-\x1f<>]', '', str(item.get('name') or code)).strip()[:40] or code,
+            'dir': direction,
+            'price': price,
+            'triggered': item.get('triggered') is True,
+        })
+        seen.add(alert_id)
+        rows.append(clean)
+    return rows[:PROFILE_LIST_LIMITS['alerts']]
+
+
+def _price_alert_effect_fingerprint(data, alert_id):
+    rows = _price_alerts((data if isinstance(data, dict) else {}).get('alerts'))
+    target = next((row for row in rows if row.get('id') == str(alert_id or '')), None)
+    return _chat_hash({'alertId': str(alert_id or ''), 'alert': target})
+
+
+def _same_price_alert(row, code, direction, price):
+    try:
+        same_price = abs(float(row.get('price')) - float(price)) < 0.0005
+    except (TypeError, ValueError):
+        same_price = False
+    return (str(row.get('code') or '') == code
+            and str(row.get('dir') or '') == direction
+            and same_price and row.get('triggered') is not True)
 
 
 def _chat_watchlist(value):
@@ -2030,6 +2497,63 @@ def _chat_watch_fingerprint(rows):
     return _chat_hash(_chat_watchlist(rows))
 
 
+def _research_watch_scope_fingerprint(workflow):
+    item = workflow if isinstance(workflow, dict) else {}
+    return _chat_hash({
+        'method': research_watch_method_fingerprint(item),
+        'watch': item.get('watch') if isinstance(item.get('watch'), dict) else None,
+        'updatedAt': item.get('updatedAt'),
+    })
+
+
+def _research_watch_control_scope(workflow):
+    """Freeze only the single watch object controlled by Whale.
+
+    Runs, research results and every other workflow field are deliberately
+    excluded so an undo can never overwrite unrelated research progress.
+    """
+    item = workflow if isinstance(workflow, dict) else {}
+    watch = item.get('watch') if isinstance(item.get('watch'), dict) else None
+    return {
+        'workflowId': str(item.get('id') or ''),
+        'watch': json.loads(json.dumps(watch, ensure_ascii=False)) if watch else None,
+    }
+
+
+def _research_watch_control_fingerprint(workflow):
+    return _chat_hash(_research_watch_control_scope(workflow))
+
+
+def _resolve_research_watch_control(data, object_ref, operation, current_time=None):
+    """Resolve an object-control request from canonical profile state."""
+    object_ref = str(object_ref or '').strip()[:180]
+    operation = str(operation or '').strip().lower()
+    if not object_ref.startswith('research_watch:') or object_ref == 'research_watch:all':
+        raise ValueError('当前只能逐项控制具体研究值守')
+    workflow_id = object_ref.split(':', 1)[1]
+    rows = [row for row in (data if isinstance(data, dict) else {}).get('research_workflows') or []
+            if isinstance(row, dict) and row.get('id')]
+    index = next((i for i, row in enumerate(rows)
+                  if str(row.get('id') or '') == workflow_id), -1)
+    if index < 0 or not isinstance(rows[index].get('watch'), dict):
+        raise ValueError('没有找到这条研究值守，未修改任何内容。')
+    workflow = rows[index]
+    state = research_watch_state(workflow, _chat_now(current_time))
+    if operation == 'pause' and state != 'active':
+        raise ValueError('这条研究值守当前不能暂停，请重新核对状态。')
+    if operation == 'resume' and state != 'paused':
+        raise ValueError('这条研究值守当前不能直接恢复，请查看原因或重新确认授权。')
+    if operation not in {'pause', 'resume'}:
+        raise ValueError('当前只支持暂停或恢复单条研究值守')
+    target = workflow.get('target') if isinstance(workflow.get('target'), dict) else {}
+    label = str(target.get('name') or target.get('code') or workflow.get('title') or '研究流程')[:80]
+    return {
+        'rows': rows, 'index': index, 'workflow': workflow,
+        'workflowId': workflow_id, 'objectRef': object_ref,
+        'operation': operation, 'label': label, 'state': state,
+    }
+
+
 def _chat_iso(value):
     try:
         return datetime.fromisoformat(str(value).replace('Z', '+00:00'))
@@ -2043,10 +2567,18 @@ def _chat_now(value=None):
 
 
 def _resolve_chat_security(code, fallback=''):
-    """Resolve the display name from a server-side market source, never from model text alone."""
+    """Resolve a security from the server profile or market source, never model text alone."""
     code = normalize_code(str(code or ''))
     if len(code) != 6:
         return None
+    try:
+        watch = (load_profile().get('data') or {}).get('watchlist') or []
+        item = next((row for row in watch if isinstance(row, dict)
+                     and normalize_code(str(row.get('code') or '')) == code), None)
+        if item and str(item.get('name') or '').strip():
+            return {'code': code, 'name': str(item['name']).strip()[:40]}
+    except Exception:
+        pass
     try:
         rows = cached('all_stocks', 2 * 3600, em_all_stocks)
         item = next((row for row in rows if str(row.get('code') or '') == code), None)
@@ -2064,7 +2596,7 @@ def _resolve_chat_security(code, fallback=''):
     return None
 
 
-def _sanitize_chat_safe_action(raw):
+def _sanitize_chat_safe_action(raw, current_time=None, source='local'):
     if not isinstance(raw, dict):
         return None, 'action_not_object'
     action_type = str(raw.get('type') or '').strip().lower()
@@ -2081,6 +2613,80 @@ def _sanitize_chat_safe_action(raw):
         return {'type': 'quote', 'code': code, 'name': name or code}, None
     if action_type == 'refresh':
         return {'type': 'refresh'}, None
+    if action_type == 'open_view':
+        view = str(raw.get('view') or '').strip().lower()
+        if view not in CHAT_ACTION_SAFE_VIEWS:
+            return None, 'view_not_allowed'
+        action = {'type': 'open_view', 'view': view}
+        if source == 'local' and raw.get('manual') is True:
+            action['manual'] = True
+        label = (re.sub(r'[\x00-\x1f<>]', '', str(raw.get('label') or '')).strip()[:32]
+                 if source == 'local' else '')
+        if label:
+            action['label'] = label
+        return action, None
+    if action_type == 'research_draft_preview':
+        if preview_research_intent is None:
+            return None, 'research_intent_unavailable'
+        draft = raw.get('draft') if isinstance(raw.get('draft'), dict) else {}
+        preview = preview_research_workflow(draft)
+        if not preview.get('ready') or preview.get('blockers'):
+            return None, 'research_preview_not_ready'
+        expected = str(raw.get('previewId') or '')
+        if expected and expected != preview.get('previewId'):
+            return None, 'research_preview_changed'
+        return {
+            'type': 'research_draft_preview',
+            'draft': preview.get('draft'),
+            'preview': preview,
+            'continuousRequested': raw.get('continuousRequested') is True,
+        }, None
+    if action_type == 'research_watch_preview':
+        try:
+            task_result = _research_result_context(raw.get('contextRef'))
+            profile = load_profile()
+            workflow = next((row for row in (profile.get('data') or {}).get('research_workflows') or []
+                             if isinstance(row, dict)
+                             and str(row.get('id') or '') == task_result.get('workflowId')), None)
+            if not workflow:
+                return None, 'research_workflow_missing'
+            options = raw.get('options') if isinstance(raw.get('options'), dict) else {}
+            preview = preview_research_watch(workflow, options, _chat_now(current_time))
+            if not preview.get('ready') or preview.get('blockers'):
+                return None, 'research_watch_not_ready'
+            context_ref = task_result.get('contextRef') or {}
+            live_watch = workflow.get('watch') if isinstance(workflow.get('watch'), dict) else {}
+            already_active = bool(
+                research_watch_state(workflow, _chat_now(current_time)) == 'active'
+                and live_watch.get('methodFingerprint') == preview.get('methodFingerprint')
+                and live_watch.get('frequency') == preview.get('frequency')
+                and live_watch.get('delivery') == preview.get('delivery')
+                and live_watch.get('expiresAt') == preview.get('expiresAt'))
+            return {
+                'type': 'research_watch_preview',
+                'actionId': 'watch-action:' + str(preview.get('previewId') or '')[:80],
+                'workflowId': task_result['workflowId'],
+                'runId': task_result['runId'],
+                'resultFingerprint': task_result['resultFingerprint'],
+                'title': task_result.get('title'),
+                'target': task_result.get('target'),
+                'dataAsOf': task_result.get('dataAsOf'),
+                'contextRef': context_ref,
+                'options': {
+                    'frequency': preview.get('frequency'),
+                    'delivery': preview.get('delivery'),
+                    'expiresAt': preview.get('expiresAt'),
+                },
+                'watchStateFingerprint': _research_watch_scope_fingerprint(workflow),
+                'preview': preview,
+                'status': 'active' if already_active else 'preview',
+                'receipt': ({
+                    'status': 'active', 'nextCheckAt': live_watch.get('nextCheckAt'),
+                    'expiresAt': live_watch.get('expiresAt'), 'noChange': True,
+                } if already_active else None),
+            }, None
+        except ValueError:
+            return None, 'research_context_changed'
     return None, 'not_safe_action'
 
 
@@ -2101,29 +2707,60 @@ def preview_chat_actions(actions, source='local', current_time=None):
     source = re.sub(r'[^a-z0-9_-]', '', str(source or 'local').lower())[:24] or 'local'
     safe_actions, plans, rejected = [], [], []
     raw_actions = actions if isinstance(actions, list) else []
+    routine_previews = {}
+    # Safe previews may read local readiness/profile-derived configuration.  Do
+    # that before the profile mutation lock so a pure preview cannot deadlock by
+    # re-entering a profile read.
+    for raw in raw_actions[:8]:
+        action_type = str(raw.get('type') or '').strip().lower() if isinstance(raw, dict) else ''
+        if action_type not in CHAT_ACTION_SAFE_TYPES:
+            continue
+        clean, reason = _sanitize_chat_safe_action(raw, now, source)
+        if clean:
+            safe_actions.append(clean)
+        else:
+            rejected.append({'type': action_type or 'unknown', 'reason': reason})
     # Resolve securities before taking the profile lock; upstream latency must not block profile writes.
     resolved_securities = {}
     for raw in raw_actions[:8]:
         if not isinstance(raw, dict) or str(raw.get('type') or '').strip().lower() not in {
-                'watch_add', 'watch_remove'}:
+                'watch_add', 'watch_remove', 'price_alert_create'}:
             continue
         code = normalize_code(str(raw.get('code') or ''))
         if code not in resolved_securities:
             resolved_securities[code] = _resolve_chat_security(code, raw.get('name') or '')
+    # Routine previews may consult an external trade calendar. Resolve them from
+    # a snapshot outside the mutation lock, then reject if that scope changed.
+    if any(isinstance(raw, dict) and str(raw.get('type') or '').strip().lower() == 'routine_control'
+           for raw in raw_actions[:8]):
+        snapshot_data = (load_profile().get('data') or {})
+        snapshot_fingerprint = _routine_control_scope_fingerprint(snapshot_data)
+        trade_dates = _routine_trade_dates(now)
+        for raw_index, raw in enumerate(raw_actions[:8]):
+            if (not isinstance(raw, dict)
+                    or str(raw.get('type') or '').strip().lower() != 'routine_control'):
+                continue
+            try:
+                routine_previews[raw_index] = {
+                    'preview': parse_routine_control_intent(
+                        raw.get('text'), snapshot_data, now, trade_dates=trade_dates),
+                    'scopeFingerprint': snapshot_fingerprint,
+                }
+            except ValueError as exc:
+                routine_previews[raw_index] = {'error': str(exc)[:180]}
     with _profile_lock:
         current = _read_profile_unlocked()
         data = current['data']
         watchlist = _chat_watchlist(data.get('watchlist'))
         watch_fingerprint = _chat_watch_fingerprint(watchlist)
+        service_scope = _service_plan_scope(data)
+        service_fingerprint = _chat_hash(service_scope)
+        routine_control_scope = _routine_control_scope(data)
+        routine_control_fingerprint = _chat_hash(routine_control_scope)
         stored = list(data.get('chat_action_plans') or [])
-        for raw in raw_actions[:8]:
+        for raw_index, raw in enumerate(raw_actions[:8]):
             action_type = str(raw.get('type') or '').strip().lower() if isinstance(raw, dict) else ''
             if action_type in CHAT_ACTION_SAFE_TYPES:
-                clean, reason = _sanitize_chat_safe_action(raw)
-                if clean:
-                    safe_actions.append(clean)
-                else:
-                    rejected.append({'type': action_type or 'unknown', 'reason': reason})
                 continue
             if action_type not in CHAT_ACTION_WRITE_TYPES:
                 rejected.append({'type': action_type or 'unknown', 'reason': 'action_not_allowed'})
@@ -2132,22 +2769,115 @@ def preview_chat_actions(actions, source='local', current_time=None):
             security = None
             existing = None
             existing_index = -1
-            if action_type in {'watch_add', 'watch_remove'}:
+            if action_type in {'watch_add', 'watch_remove', 'price_alert_create'}:
                 code = normalize_code(str(raw.get('code') or ''))
-                existing_index = next((index for index, item in enumerate(watchlist)
-                                       if item.get('code') == code), -1)
-                existing = watchlist[existing_index] if existing_index >= 0 else None
+                if action_type in {'watch_add', 'watch_remove'}:
+                    existing_index = next((index for index, item in enumerate(watchlist)
+                                           if item.get('code') == code), -1)
+                    existing = watchlist[existing_index] if existing_index >= 0 else None
                 security = ({'code': code, 'name': str(existing.get('name') or code)[:40]}
                             if action_type == 'watch_remove' and existing
                             else resolved_securities.get(code))
                 if not security:
                     rejected.append({'type': action_type, 'reason': 'security_not_resolved'})
                     continue
+            elif action_type == 'price_alert_remove':
+                alert_id = re.sub(r'[^a-zA-Z0-9:_-]', '', str(raw.get('alertId') or ''))[:120]
+                if not alert_id:
+                    rejected.append({'type': action_type, 'reason': '缺少要删除的提醒编号'})
+                    continue
+                alerts = _price_alerts(data.get('alerts'))
+                existing_index = next((index for index, item in enumerate(alerts)
+                                       if item.get('id') == alert_id), -1)
+                existing = alerts[existing_index] if existing_index >= 0 else None
 
             created = now.isoformat(timespec='seconds')
             expires = (now + timedelta(seconds=CHAT_ACTION_PLAN_TTL_SECONDS)).isoformat(timespec='seconds')
             plan_id = 'cap_' + secrets.token_urlsafe(18)
-            if action_type == 'watch_add':
+            service_preview = None
+            object_control = None
+            requires_trial = False
+            if action_type == 'service_object_control':
+                try:
+                    object_control = _resolve_research_watch_control(
+                        data, raw.get('objectRef'), raw.get('operation'), now)
+                except ValueError as exc:
+                    rejected.append({'type': action_type, 'reason': str(exc)[:180]})
+                    continue
+                operation = object_control['operation']
+                label = object_control['label']
+                clean_action = {
+                    'type': action_type,
+                    'objectRef': object_control['objectRef'],
+                    'operation': operation,
+                    'workflowId': object_control['workflowId'],
+                    'label': label,
+                }
+                no_change = False
+                title = ('暂停研究值守：' if operation == 'pause' else '恢复研究值守：') + label
+                detail = (
+                    '确认后，这条流程将停止后台读取已授权来源；研究流程、历史结果和来源授权仍保留。'
+                    '关联的 AI 研判值班将停止新调用。其他研究值守、价格提醒、事件雷达和主动日程不受影响。'
+                    if operation == 'pause' else
+                    '确认后，将从下一次既定检查开始，只读取原来已确认的来源；不会补跑暂停期间的检查，'
+                    '也不会新增来源或 AI 授权。关联 AI 值班会按其独立授权和连接状态重新判断。其他服务不受影响。'
+                )
+                reversible = True
+            elif action_type == 'service_configure':
+                try:
+                    service_preview = parse_service_intent(raw.get('text'), data)
+                except ValueError as exc:
+                    rejected.append({'type': action_type, 'reason': str(exc)[:120]})
+                    continue
+                clean_action = {
+                    'type': action_type,
+                    'text': service_preview.get('input'),
+                    'understood': service_preview.get('understood') or [],
+                    'unresolved': service_preview.get('unresolved') or [],
+                    'changes': service_preview.get('changes') or [],
+                }
+                new_tasks = [row for row in clean_action['changes']
+                             if str(row.get('field') or '').startswith('marketRoutine.tasks.')
+                             and row.get('from') is False and row.get('to') is True]
+                requires_trial = bool(new_tasks)
+                if new_tasks:
+                    clean_action['trialKind'] = str(new_tasks[0]['field']).split('.')[-1]
+                no_change = not clean_action['changes']
+                title = '主动服务调整'
+                understood_text = '；'.join(clean_action['understood']) or '暂未识别出可应用设置'
+                unresolved_text = (' 未处理：' + '；'.join(clean_action['unresolved'])
+                                   if clean_action['unresolved'] else '')
+                detail = (('首次开启持续服务前，必须先查看一次真实试运行样例并单独授权；旧行动单不会直接开启。'
+                           + unresolved_text) if requires_trial else
+                          ((understood_text + '。' + unresolved_text).strip()
+                          if no_change else
+                          ('确认后将应用 %d 项变化：%s。%s不会修改自选、扩大数据来源、调用 AI 或执行交易。'
+                           % (len(clean_action['changes']), understood_text, unresolved_text))))
+                reversible = not no_change
+            elif action_type == 'routine_control':
+                prepared = routine_previews.get(raw_index) or {}
+                if prepared.get('error'):
+                    rejected.append({'type': action_type, 'reason': prepared['error']})
+                    continue
+                if prepared.get('scopeFingerprint') != routine_control_fingerprint:
+                    rejected.append({'type': action_type,
+                                     'reason': '主动日程状态刚刚发生变化，请重新生成行动单'})
+                    continue
+                control_preview = prepared.get('preview') or {}
+                clean_action = {
+                    'type': action_type,
+                    'text': control_preview.get('input'),
+                    'operation': control_preview.get('operation'),
+                }
+                if control_preview.get('pausedUntil'):
+                    clean_action['pausedUntil'] = control_preview['pausedUntil']
+                if control_preview.get('target'):
+                    clean_action['target'] = control_preview['target']
+                no_change = control_preview.get('noChange') is True
+                title = control_preview.get('title') or '临时日程控制'
+                detail = control_preview.get('detail') or '不会修改任何设置。'
+                reversible = not no_change
+            elif action_type == 'watch_add':
                 clean_action = {'type': action_type, **security}
                 no_change = existing is not None
                 title = ('无需重复加入自选' if no_change else '加入自选') + '：' + security['name']
@@ -2163,6 +2893,50 @@ def preview_chat_actions(actions, source='local', current_time=None):
                           if no_change else
                           f"确认后只移出 {security['name']}（{security['code']}）；不会删除提醒、研究流程或历史记录。")
                 reversible = not no_change
+            elif action_type == 'price_alert_create':
+                direction = str(raw.get('dir') or '').strip().lower()
+                try:
+                    price = round(float(raw.get('price')), 3)
+                except (TypeError, ValueError):
+                    price = 0
+                if direction not in {'up', 'down'}:
+                    rejected.append({'type': action_type, 'reason': '请明确说上破还是下破'})
+                    continue
+                if not math.isfinite(price) or price <= 0 or price > 1_000_000_000:
+                    rejected.append({'type': action_type, 'reason': '目标价必须是大于 0 的数字'})
+                    continue
+                alerts = _price_alerts(data.get('alerts'))
+                existing = next((row for row in alerts
+                                 if _same_price_alert(row, security['code'], direction, price)), None)
+                if not existing and len(alerts) >= PROFILE_LIST_LIMITS['alerts']:
+                    rejected.append({'type': action_type, 'reason': '价格提醒已达到 500 条上限，请先清理旧提醒'})
+                    continue
+                alert_id = (str(existing.get('id')) if existing else
+                            'alert_' + secrets.token_urlsafe(14))
+                clean_action = {
+                    'type': action_type, **security, 'dir': direction, 'price': price,
+                    'alertId': alert_id, 'triggerOnce': True,
+                }
+                no_change = existing is not None
+                direction_label = '上破 ≥' if direction == 'up' else '下破 ≤'
+                title = ('提醒已存在' if no_change else '创建价格提醒') + '：' + security['name']
+                monitor_enabled = normalize_monitor_config(data.get('background_monitor')).get('enabled') is True
+                detail = (f"{security['name']}（{security['code']}）已有相同的“{direction_label} {price:g}”条件，不会重复创建。"
+                          if no_change else
+                          f"确认后保存一次性条件：{security['name']}（{security['code']}）{direction_label} {price:g}。"
+                          + ('后台监控正在运行；到价后进入提醒中心。'
+                             if monitor_enabled else
+                             '当前后台监控未开启；本次只保存条件，不会自动开启监控。'))
+                reversible = not no_change
+            elif action_type == 'price_alert_remove':
+                alert_id = re.sub(r'[^a-zA-Z0-9:_-]', '', str(raw.get('alertId') or ''))[:120]
+                no_change = existing is None
+                label = str((existing or {}).get('name') or (existing or {}).get('code') or '这条提醒')
+                clean_action = {'type': action_type, 'alertId': alert_id}
+                title = ('提醒已不存在' if no_change else '删除价格提醒') + '：' + label
+                detail = ('这条提醒已经不存在，不会写入任何变化。' if no_change else
+                          '确认后只删除这一条价格条件；不会关闭后台监控或影响其他提醒。')
+                reversible = not no_change
             else:
                 clean_action = {'type': 'record'}
                 no_change = False
@@ -2170,25 +2944,50 @@ def preview_chat_actions(actions, source='local', current_time=None):
                 detail = '确认后将重新核对当前数据日并写入情绪历史；同一数据日不会重复记录。该操作不可撤销。'
                 reversible = False
 
-            status = 'no_change' if no_change else 'pending'
+            status = 'no_change' if no_change else 'trial_required' if requires_trial else 'pending'
             plan = {
                 'id': plan_id, 'schema': 1, 'modelVersion': 'chat-action-plan-v1',
                 'status': status, 'source': source,
                 'createdAt': created, 'expiresAt': expires,
                 'profileRevision': int(current.get('revision') or 0),
-                'scopeFingerprint': watch_fingerprint if action_type.startswith('watch_') else None,
-                'fingerprint': _chat_hash({'action': clean_action, 'scope': watch_fingerprint,
+                'scopeFingerprint': (watch_fingerprint if action_type.startswith('watch_') else
+                                     _price_alert_effect_fingerprint(data, clean_action.get('alertId'))
+                                     if action_type.startswith('price_alert_') else
+                                     _research_watch_control_fingerprint(object_control['workflow'])
+                                     if action_type == 'service_object_control' else
+                                     service_fingerprint if action_type == 'service_configure' else
+                                     routine_control_fingerprint if action_type == 'routine_control' else None),
+                'fingerprint': _chat_hash({'action': clean_action,
+                                           'scope': (_research_watch_control_fingerprint(object_control['workflow'])
+                                                     if action_type == 'service_object_control'
+                                                     else service_fingerprint if action_type == 'service_configure'
+                                                     else routine_control_fingerprint
+                                                     if action_type == 'routine_control'
+                                                     else _price_alert_effect_fingerprint(
+                                                         data, clean_action.get('alertId'))
+                                                     if action_type.startswith('price_alert_')
+                                                     else watch_fingerprint),
                                            'revision': int(current.get('revision') or 0)}),
                 'title': title, 'detail': detail,
-                'scope': 'watchlist' if action_type.startswith('watch_') else 'emotion_history',
-                'reversible': reversible, 'undoUntil': None,
+                'scope': ('watchlist' if action_type.startswith('watch_') else
+                          'price_alert' if action_type.startswith('price_alert_') else
+                          'research_watch' if action_type == 'service_object_control' else
+                          'proactive_service' if action_type in {'service_configure', 'routine_control'}
+                          else 'emotion_history'),
+                'reversible': reversible and not requires_trial, 'undoUntil': None,
                 'requiresConfirmation': status == 'pending', 'action': clean_action,
                 'existingItem': existing, 'existingIndex': existing_index,
+                'servicePatch': (service_preview.get('patch') if service_preview else None),
+                'beforeState': (service_scope if action_type == 'service_configure' else
+                                routine_control_scope if action_type == 'routine_control' else
+                                _research_watch_control_scope(object_control['workflow'])
+                                if action_type == 'service_object_control' else None),
                 'contract': {
                     'requiresExplicitConfirmation': status == 'pending',
                     'automaticExecution': False,
                     'tradingAllowed': False,
                     'serverRevalidation': True,
+                    'trialRequired': requires_trial,
                 },
             }
             stored.append(plan)
@@ -2203,6 +3002,99 @@ def _chat_receipt_public(receipt):
     return json.loads(json.dumps(receipt, ensure_ascii=False)) if isinstance(receipt, dict) else None
 
 
+def chat_action_status(plan_ids, current_time=None):
+    """Project authoritative action state without replaying or mutating an action."""
+    if not isinstance(plan_ids, list):
+        raise ValueError('planIds must be an array')
+    ids = []
+    for value in plan_ids[:50]:
+        plan_id = str(value or '').strip()[:120]
+        if plan_id and plan_id not in ids:
+            ids.append(plan_id)
+    if not ids:
+        return {'plans': [], 'unavailableIds': []}
+
+    now = _chat_now(current_time)
+    profile = load_profile()
+    data = profile.get('data') or {}
+    stored = {str(row.get('id')): row for row in (data.get('chat_action_plans') or [])
+              if isinstance(row, dict) and row.get('id') in ids}
+    receipts = list(data.get('chat_action_receipts') or [])
+    result, unavailable = [], []
+    for plan_id in ids:
+        plan = stored.get(plan_id)
+        if not plan:
+            unavailable.append(plan_id)
+            continue
+        public = _chat_plan_public(plan)
+        # Expiry is a time projection. Status lookup itself stays read-only.
+        expires = _chat_iso(plan.get('expiresAt'))
+        if plan.get('status') in {'pending', 'trial_required'} and expires and now > expires:
+            public['status'] = 'expired'
+            public['requiresConfirmation'] = False
+            public['failure'] = '行动单已过期，请重新提出需求。'
+        if (public.get('status') in {'pending', 'trial_required'}
+                and (plan.get('action') or {}).get('type') == 'service_configure'
+                and _service_plan_scope_fingerprint(data) != plan.get('scopeFingerprint')):
+            public['status'] = 'stale'
+            public['requiresConfirmation'] = False
+            public['failure'] = '主动服务设置已变化；请按原话重新生成行动单。'
+        if (public.get('status') == 'pending'
+                and (plan.get('action') or {}).get('type') == 'routine_control'
+                and _routine_control_scope_fingerprint(data) != plan.get('scopeFingerprint')):
+            public['status'] = 'stale'
+            public['requiresConfirmation'] = False
+            public['failure'] = '下一次日程或暂停状态已经变化；请按原话重新生成行动单。'
+        if (public.get('status') == 'pending'
+                and (plan.get('action') or {}).get('type') == 'service_object_control'):
+            try:
+                control = _resolve_research_watch_control(
+                    data, (plan.get('action') or {}).get('objectRef'),
+                    (plan.get('action') or {}).get('operation'), now)
+                current_fingerprint = _research_watch_control_fingerprint(control['workflow'])
+            except ValueError:
+                current_fingerprint = None
+            if current_fingerprint != plan.get('scopeFingerprint'):
+                public['status'] = 'stale'
+                public['requiresConfirmation'] = False
+                public['failure'] = '这条研究值守的状态刚刚发生变化，没有执行旧操作。请重新核对。'
+        if (public.get('status') == 'pending'
+                and (plan.get('action') or {}).get('type') in {'price_alert_create', 'price_alert_remove'}
+                and _price_alert_effect_fingerprint(
+                    data, (plan.get('action') or {}).get('alertId')) != plan.get('scopeFingerprint')):
+            public['status'] = 'stale'
+            public['requiresConfirmation'] = False
+            public['failure'] = '这条价格提醒的位置已经变化；请刷新后重新操作。'
+        if (public.get('status') == 'executed' and public.get('reversible')
+                and str((plan.get('action') or {}).get('type') or '').startswith('price_alert_')
+                and _price_alert_effect_fingerprint(
+                    data, (plan.get('action') or {}).get('alertId')) != plan.get('afterEffectFingerprint')):
+            public['reversible'] = False
+            public['failure'] = '这条价格提醒后来已经变化，为避免覆盖现状，不再提供撤销。'
+        if (public.get('status') == 'executed' and public.get('reversible')
+                and (plan.get('action') or {}).get('type') == 'service_object_control'):
+            workflow_id = str((plan.get('action') or {}).get('workflowId') or '')
+            workflow = next((row for row in data.get('research_workflows') or []
+                             if isinstance(row, dict) and str(row.get('id') or '') == workflow_id), None)
+            if (_research_watch_control_fingerprint(workflow)
+                    if workflow else None) != plan.get('afterEffectFingerprint'):
+                public['reversible'] = False
+                public['failure'] = '这条研究值守后来已经变化，为避免覆盖现状，不再提供撤销。'
+        # A process may stop after claiming a slow action. Never replay it from a
+        # status check or pretend it succeeded when no durable receipt exists.
+        executed_at = _chat_iso(plan.get('executedAt'))
+        if (plan.get('status') == 'executing' and executed_at
+                and now > executed_at + timedelta(minutes=2)):
+            public['status'] = 'unknown'
+            public['requiresConfirmation'] = False
+            public['failure'] = '上次执行结果未能确认；系统没有自动重试，请重新核对后再操作。'
+        receipt = next((row for row in reversed(receipts)
+                        if isinstance(row, dict) and row.get('planId') == plan_id), None)
+        public['receipt'] = _chat_receipt_public(receipt)
+        result.append(public)
+    return {'plans': result, 'unavailableIds': unavailable}
+
+
 def mutate_chat_action_plan(action, plan_id, current_time=None):
     """Confirm, dismiss or undo a server-owned plan. Client-supplied action details are ignored."""
     action = str(action or '').strip().lower()
@@ -2210,6 +3102,19 @@ def mutate_chat_action_plan(action, plan_id, current_time=None):
     if action not in {'confirm', 'dismiss', 'undo'} or not plan_id:
         raise ValueError('invalid chat action mutation')
     now = _chat_now(current_time)
+    routine_trade_dates = None
+    if action == 'confirm':
+        # Inspect only enough state to decide whether calendar I/O is needed,
+        # then release the lock before resolving it. The authoritative plan is
+        # read and revalidated again below.
+        with _profile_lock:
+            preliminary = _read_profile_unlocked()
+            preliminary_plan = next((item for item in preliminary['data'].get('chat_action_plans') or []
+                                     if isinstance(item, dict) and item.get('id') == plan_id), None)
+        preliminary_action = (preliminary_plan or {}).get('action') or {}
+        if (preliminary_action.get('type') == 'routine_control'
+                and preliminary_action.get('operation') in {'skip_next', 'resume'}):
+            routine_trade_dates = _routine_trade_dates(now)
 
     with _profile_lock:
         current = _read_profile_unlocked()
@@ -2225,43 +3130,146 @@ def mutate_chat_action_plan(action, plan_id, current_time=None):
                                if row.get('planId') == plan_id), None)
 
         if action == 'dismiss':
-            if plan.get('status') == 'pending':
+            if plan.get('status') in {'pending', 'trial_required'}:
+                action_type = (plan.get('action') or {}).get('type')
+                if action_type == 'service_configure' and plan.get('authorizedKinds'):
+                    if _service_plan_scope_fingerprint(data) != plan.get('scopeFingerprint'):
+                        plan['status'] = 'stale'
+                        plan['failure'] = '主动服务设置已发生新变化，为避免覆盖现状，请重新核对。'
+                        plans[index] = plan
+                        data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                        _write_profile_unlocked(current)
+                        raise ValueError(plan['failure'])
+                    before = plan.get('beforeState') if isinstance(plan.get('beforeState'), dict) else {}
+                    _apply_service_plan_patch_unlocked(data, {
+                        'routineTasks': before.get('tasks') or {},
+                        'routineDelivery': before.get('routineDelivery'),
+                        'attentionPreferences': before.get('attention') or {},
+                    }, now)
+                    _append_service_authorization_revocation_unlocked(data, plan, now)
                 plan['status'] = 'dismissed'
                 plan['requiresConfirmation'] = False
                 plan['dismissedAt'] = now.isoformat(timespec='seconds')
                 plans[index] = plan
                 data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
                 _write_profile_unlocked(current)
+                if action_type == 'service_configure':
+                    _routine_wake.set()
             return {'plan': _chat_plan_public(plan), 'receipt': _chat_receipt_public(latest_receipt),
                     'watchlist': _chat_watchlist(data.get('watchlist'))}
 
         if action == 'undo':
             if plan.get('status') == 'undone' and latest_receipt:
                 return {'plan': _chat_plan_public(plan), 'receipt': _chat_receipt_public(latest_receipt),
-                        'watchlist': _chat_watchlist(data.get('watchlist'))}
+                        'watchlist': _chat_watchlist(data.get('watchlist')),
+                        'alerts': _price_alerts(data.get('alerts'))}
             if plan.get('status') != 'executed' or not plan.get('reversible'):
                 raise ValueError('action is not reversible')
             undo_until = _chat_iso(plan.get('undoUntil'))
             if not undo_until or now > undo_until:
                 raise ValueError('undo window expired')
-            watchlist = _chat_watchlist(data.get('watchlist'))
-            if _chat_watch_fingerprint(watchlist) != plan.get('afterFingerprint'):
-                plan['status'] = 'stale'
-                plan['failure'] = '自选已发生新变化，为避免覆盖现状，请手动处理。'
-                plans[index] = plan
-                data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
-                _write_profile_unlocked(current)
-                raise ValueError(plan['failure'])
-            target = plan.get('existingItem')
             action_type = (plan.get('action') or {}).get('type')
-            code = (plan.get('action') or {}).get('code')
-            if action_type == 'watch_add':
-                watchlist = [item for item in watchlist if item.get('code') != code]
-            elif action_type == 'watch_remove' and isinstance(target, dict):
-                insert_at = max(0, min(int(plan.get('existingIndex') or 0), len(watchlist)))
-                watchlist.insert(insert_at, target)
+            if action_type == 'service_configure':
+                if _service_plan_scope_fingerprint(data) != plan.get('afterFingerprint'):
+                    plan['status'] = 'stale'
+                    plan['failure'] = '主动服务设置已发生新变化，为避免覆盖现状，请重新核对。'
+                    plans[index] = plan
+                    data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                    _write_profile_unlocked(current)
+                    raise ValueError(plan['failure'])
+                before = plan.get('beforeState') if isinstance(plan.get('beforeState'), dict) else {}
+                restore_patch = {
+                    'routineTasks': before.get('tasks') or {},
+                    'routineDelivery': before.get('routineDelivery'),
+                    'attentionPreferences': before.get('attention') or {},
+                }
+                _apply_service_plan_patch_unlocked(data, restore_patch, now)
+                _append_service_authorization_revocation_unlocked(data, plan, now)
+                watchlist = _chat_watchlist(data.get('watchlist'))
+            elif action_type == 'routine_control':
+                if _routine_control_effect_fingerprint(data, plan.get('action') or {}) != plan.get('afterEffectFingerprint'):
+                    plan['status'] = 'stale'
+                    plan['failure'] = '之后已有新的日程调整，为避免覆盖现状，本次没有撤销。'
+                    plans[index] = plan
+                    data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                    _write_profile_unlocked(current)
+                    raise ValueError(plan['failure'])
+                before = plan.get('beforeState') if isinstance(plan.get('beforeState'), dict) else {}
+                _restore_routine_control_unlocked(data, before, plan.get('action') or {})
+                watchlist = _chat_watchlist(data.get('watchlist'))
+            elif action_type == 'service_object_control':
+                workflow_id = str((plan.get('action') or {}).get('workflowId') or '')
+                rows = [dict(row) for row in data.get('research_workflows') or []
+                        if isinstance(row, dict) and row.get('id')]
+                workflow_index = next((i for i, row in enumerate(rows)
+                                       if str(row.get('id') or '') == workflow_id), -1)
+                if workflow_index < 0:
+                    raise ValueError('没有找到这条研究值守，未修改任何内容。')
+                if (_research_watch_control_fingerprint(rows[workflow_index])
+                        != plan.get('afterEffectFingerprint')):
+                    plan['status'] = 'stale'
+                    plan['failure'] = '这条研究值守后来已经变化，为避免覆盖现状，本次没有撤销。'
+                    plans[index] = plan
+                    data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                    _write_profile_unlocked(current)
+                    raise ValueError(plan['failure'])
+                before = plan.get('beforeState') if isinstance(plan.get('beforeState'), dict) else {}
+                before_watch = before.get('watch')
+                if not isinstance(before_watch, dict):
+                    raise ValueError('撤销所需的研究值守快照不存在')
+                rows[workflow_index]['watch'] = json.loads(json.dumps(before_watch, ensure_ascii=False))
+                rows[workflow_index]['updatedAt'] = now.isoformat(timespec='seconds')
+                data['research_workflows'] = rows[-PROFILE_LIST_LIMITS['research_workflows']:]
+                watchlist = _chat_watchlist(data.get('watchlist'))
+            elif action_type in {'price_alert_create', 'price_alert_remove'}:
+                alert_id = str((plan.get('action') or {}).get('alertId') or '')
+                if _price_alert_effect_fingerprint(data, alert_id) != plan.get('afterEffectFingerprint'):
+                    plan['status'] = 'stale'
+                    plan['failure'] = '这条价格提醒后来已经变化，为避免覆盖现状，本次没有撤销。'
+                    plans[index] = plan
+                    data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                    _write_profile_unlocked(current)
+                    raise ValueError(plan['failure'])
+                alerts = _price_alerts(data.get('alerts'))
+                if action_type == 'price_alert_create':
+                    target = next((row for row in alerts if row.get('id') == alert_id), None)
+                    if not target or target.get('triggered') is True:
+                        raise ValueError('提醒已触发或不存在，不能撤销创建')
+                    alerts = [row for row in alerts if row.get('id') != alert_id]
+                else:
+                    target = plan.get('existingItem')
+                    if not isinstance(target, dict):
+                        raise ValueError('撤销所需的提醒快照不存在')
+                    if any(_same_price_alert(row, target.get('code'), target.get('dir'), target.get('price'))
+                           for row in alerts):
+                        plan['status'] = 'stale'
+                        plan['failure'] = '已有相同价格条件，为避免重复，本次没有恢复。'
+                        plans[index] = plan
+                        data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                        _write_profile_unlocked(current)
+                        raise ValueError(plan['failure'])
+                    insert_at = max(0, min(int(plan.get('existingIndex') or 0), len(alerts)))
+                    alerts.insert(insert_at, target)
+                data['alerts'] = alerts
+                watchlist = _chat_watchlist(data.get('watchlist'))
             else:
-                raise ValueError('undo contract unavailable')
+                watchlist = _chat_watchlist(data.get('watchlist'))
+                if _chat_watch_fingerprint(watchlist) != plan.get('afterFingerprint'):
+                    plan['status'] = 'stale'
+                    plan['failure'] = '自选已发生新变化，为避免覆盖现状，请手动处理。'
+                    plans[index] = plan
+                    data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                    _write_profile_unlocked(current)
+                    raise ValueError(plan['failure'])
+                target = plan.get('existingItem')
+                code = (plan.get('action') or {}).get('code')
+                if action_type == 'watch_add':
+                    watchlist = [item for item in watchlist if item.get('code') != code]
+                elif action_type == 'watch_remove' and isinstance(target, dict):
+                    insert_at = max(0, min(int(plan.get('existingIndex') or 0), len(watchlist)))
+                    watchlist.insert(insert_at, target)
+                else:
+                    raise ValueError('undo contract unavailable')
             plan['status'] = 'undone'
             plan['requiresConfirmation'] = False
             plan['undoneAt'] = now.isoformat(timespec='seconds')
@@ -2271,18 +3279,44 @@ def mutate_chat_action_plan(action, plan_id, current_time=None):
                 'summary': '已撤销：' + plan.get('title', '工作台动作'),
                 'reversible': False,
             }
+            if action_type in {'price_alert_create', 'price_alert_remove'}:
+                alert_id = str((plan.get('action') or {}).get('alertId') or '')
+                receipt.update({
+                    'objectRef': 'price_alert:' + alert_id,
+                    'beforeFingerprint': plan.get('afterEffectFingerprint'),
+                    'afterFingerprint': _price_alert_effect_fingerprint(data, alert_id),
+                    'boundary': '只撤销本行动单对应的价格条件，不影响其他提醒或任何交易能力。',
+                })
+            if action_type == 'service_object_control':
+                receipt.update({
+                    'objectRef': (plan.get('action') or {}).get('objectRef'),
+                    'beforeFingerprint': plan.get('afterEffectFingerprint'),
+                    'afterFingerprint': _research_watch_control_fingerprint(rows[workflow_index]),
+                    'boundary': '只撤销这一条研究值守的暂停或恢复；不影响其他服务、历史研究或任何交易能力。',
+                })
             plans[index] = plan
             receipts.append(receipt)
-            data['watchlist'] = watchlist
+            if action_type not in {'service_configure', 'routine_control', 'service_object_control',
+                                   'price_alert_create', 'price_alert_remove'}:
+                data['watchlist'] = watchlist
             data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
             data['chat_action_receipts'] = receipts[-PROFILE_LIST_LIMITS['chat_action_receipts']:]
-            _write_profile_unlocked(current)
-            return {'plan': _chat_plan_public(plan), 'receipt': receipt, 'watchlist': watchlist}
+            saved = _write_profile_unlocked(current)
+            if action_type in {'service_configure', 'routine_control'}:
+                _routine_wake.set()
+            if action_type in {'price_alert_create', 'price_alert_remove'}:
+                _monitor_wake.set()
+            if action_type == 'service_object_control':
+                _event_service_wake.set()
+            return {'plan': _chat_plan_public(plan), 'receipt': receipt, 'watchlist': watchlist,
+                    'alerts': _price_alerts(data.get('alerts')),
+                    'profile': saved if action_type in {'service_configure', 'routine_control'} else None}
 
         # confirm
         if plan.get('status') == 'executed' and latest_receipt:
             return {'plan': _chat_plan_public(plan), 'receipt': _chat_receipt_public(latest_receipt),
-                    'watchlist': _chat_watchlist(data.get('watchlist'))}
+                    'watchlist': _chat_watchlist(data.get('watchlist')),
+                    'alerts': _price_alerts(data.get('alerts'))}
         if plan.get('status') != 'pending':
             raise ValueError('action plan is not pending')
         expires = _chat_iso(plan.get('expiresAt'))
@@ -2295,6 +3329,212 @@ def mutate_chat_action_plan(action, plan_id, current_time=None):
             raise ValueError('action plan expired')
 
         action_type = (plan.get('action') or {}).get('type')
+        if action_type == 'service_configure':
+            if _service_plan_scope_fingerprint(data) != plan.get('scopeFingerprint'):
+                plan['status'] = 'stale'
+                plan['requiresConfirmation'] = False
+                plan['failure'] = '主动服务设置已变化，请重新生成行动单。'
+                plans[index] = plan
+                data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                _write_profile_unlocked(current)
+                raise ValueError(plan['failure'])
+            _apply_service_plan_patch_unlocked(data, plan.get('servicePatch') or {}, now)
+            plan['status'] = 'executed'
+            plan['requiresConfirmation'] = False
+            plan['executedAt'] = now.isoformat(timespec='seconds')
+            plan['undoUntil'] = (now + timedelta(seconds=CHAT_ACTION_UNDO_TTL_SECONDS)).isoformat(timespec='seconds')
+            plan['afterFingerprint'] = _service_plan_scope_fingerprint(data)
+            preference_mode = _service_plan_scope(data)['attention']['mode']
+            summary = ('主动服务安排已生效' +
+                       ('；只进入提醒中心' if preference_mode == 'center_only' else
+                        '；仅重要变化主动提醒' if preference_mode == 'high_only' else '；平衡提醒'))
+            receipt = {
+                'id': 'car_' + secrets.token_urlsafe(14), 'planId': plan_id,
+                'kind': 'execute', 'status': 'executed', 'at': plan['executedAt'],
+                'summary': summary, 'reversible': True,
+                'undoUntil': plan['undoUntil'], 'scope': _service_plan_scope(data),
+            }
+            plan['receiptId'] = receipt['id']
+            plans[index] = plan
+            receipts.append(receipt)
+            data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+            data['chat_action_receipts'] = receipts[-PROFILE_LIST_LIMITS['chat_action_receipts']:]
+            saved = _write_profile_unlocked(current)
+            _routine_wake.set()
+            return {'plan': _chat_plan_public(plan), 'receipt': receipt,
+                    'watchlist': _chat_watchlist(data.get('watchlist')), 'profile': saved}
+        if action_type == 'routine_control':
+            if _routine_control_scope_fingerprint(data) != plan.get('scopeFingerprint'):
+                plan['status'] = 'stale'
+                plan['requiresConfirmation'] = False
+                plan['failure'] = '下一次日程或暂停状态已经变化，没有执行旧安排，请重新确认。'
+                plans[index] = plan
+                data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                _write_profile_unlocked(current)
+                raise ValueError(plan['failure'])
+            summary = _apply_routine_control_unlocked(
+                data, plan.get('action') or {}, now, trade_dates=routine_trade_dates)
+            plan['status'] = 'executed'
+            plan['requiresConfirmation'] = False
+            plan['executedAt'] = now.isoformat(timespec='seconds')
+            plan['undoUntil'] = (now + timedelta(seconds=CHAT_ACTION_UNDO_TTL_SECONDS)).isoformat(timespec='seconds')
+            plan['afterFingerprint'] = _routine_control_scope_fingerprint(data)
+            plan['afterEffectFingerprint'] = _routine_control_effect_fingerprint(
+                data, plan.get('action') or {})
+            receipt = {
+                'id': 'car_' + secrets.token_urlsafe(14), 'planId': plan_id,
+                'kind': 'execute', 'status': 'executed', 'at': plan['executedAt'],
+                'summary': summary, 'reversible': True, 'undoUntil': plan['undoUntil'],
+                'scope': _routine_control_scope(data),
+                'boundary': '只控制盘前、盘中与收盘主动日程；不影响价格条件、研究值守、事件雷达、AI 授权或交易。',
+            }
+            plan['receiptId'] = receipt['id']
+            plans[index] = plan
+            receipts.append(receipt)
+            data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+            data['chat_action_receipts'] = receipts[-PROFILE_LIST_LIMITS['chat_action_receipts']:]
+            saved = _write_profile_unlocked(current)
+            _routine_wake.set()
+            return {'plan': _chat_plan_public(plan), 'receipt': receipt,
+                    'watchlist': _chat_watchlist(data.get('watchlist')), 'profile': saved}
+        if action_type == 'service_object_control':
+            try:
+                control = _resolve_research_watch_control(
+                    data, (plan.get('action') or {}).get('objectRef'),
+                    (plan.get('action') or {}).get('operation'), now)
+            except ValueError as exc:
+                plan['status'] = 'stale'
+                plan['requiresConfirmation'] = False
+                plan['failure'] = str(exc)[:180]
+                plans[index] = plan
+                data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                _write_profile_unlocked(current)
+                raise ValueError(plan['failure'])
+            if _research_watch_control_fingerprint(control['workflow']) != plan.get('scopeFingerprint'):
+                plan['status'] = 'stale'
+                plan['requiresConfirmation'] = False
+                plan['failure'] = '这条研究值守的状态刚刚发生变化，没有执行旧操作。请重新核对。'
+                plans[index] = plan
+                data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                _write_profile_unlocked(current)
+                raise ValueError(plan['failure'])
+            rows = control['rows']
+            workflow_index = control['index']
+            watch = dict(rows[workflow_index]['watch'])
+            if control['operation'] == 'pause':
+                watch.update(enabled=False, status='paused', nextCheckAt=None)
+                summary = '已暂停研究值守：' + control['label']
+            else:
+                watch.update(enabled=True, status='active',
+                             nextCheckAt=research_watch_next_check(
+                                 now, watch.get('frequency') or 'close'))
+                summary = '已恢复研究值守：' + control['label']
+            rows[workflow_index]['watch'] = watch
+            rows[workflow_index]['updatedAt'] = now.isoformat(timespec='seconds')
+            data['research_workflows'] = rows[-PROFILE_LIST_LIMITS['research_workflows']:]
+            plan['status'] = 'executed'
+            plan['requiresConfirmation'] = False
+            plan['executedAt'] = now.isoformat(timespec='seconds')
+            plan['undoUntil'] = (now + timedelta(seconds=CHAT_ACTION_UNDO_TTL_SECONDS)).isoformat(timespec='seconds')
+            plan['afterEffectFingerprint'] = _research_watch_control_fingerprint(rows[workflow_index])
+            receipt = {
+                'id': 'car_' + secrets.token_urlsafe(14), 'planId': plan_id,
+                'kind': 'execute', 'status': 'executed', 'at': plan['executedAt'],
+                'summary': summary, 'reversible': True, 'undoUntil': plan['undoUntil'],
+                'objectRef': control['objectRef'],
+                'beforeFingerprint': plan.get('scopeFingerprint'),
+                'afterFingerprint': plan['afterEffectFingerprint'],
+                'nextCheckAt': watch.get('nextCheckAt'),
+                'boundary': ('只暂停这一条研究值守；保留研究、历史结果和来源授权，其他服务不受影响。'
+                             if control['operation'] == 'pause' else
+                             '只恢复这一条研究值守；不补跑暂停期间的检查，不新增来源或 AI 授权。'),
+            }
+            plan['receiptId'] = receipt['id']
+            plans[index] = plan
+            receipts.append(receipt)
+            data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+            data['chat_action_receipts'] = receipts[-PROFILE_LIST_LIMITS['chat_action_receipts']:]
+            saved = _write_profile_unlocked(current)
+            _event_service_wake.set()
+            return {'plan': _chat_plan_public(plan), 'receipt': receipt,
+                    'watchlist': _chat_watchlist(data.get('watchlist')), 'profile': saved}
+        if action_type in {'price_alert_create', 'price_alert_remove'}:
+            alert_id = str((plan.get('action') or {}).get('alertId') or '')
+            alerts = _price_alerts(data.get('alerts'))
+            if _price_alert_effect_fingerprint(data, alert_id) != plan.get('scopeFingerprint'):
+                plan['status'] = 'stale'
+                plan['requiresConfirmation'] = False
+                plan['failure'] = '这条价格提醒的位置已经变化，请刷新后重新操作。'
+                plans[index] = plan
+                data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                _write_profile_unlocked(current)
+                raise ValueError(plan['failure'])
+            if action_type == 'price_alert_remove':
+                alerts = [row for row in alerts if row.get('id') != alert_id]
+                summary = '已删除价格提醒：' + str((plan.get('existingItem') or {}).get('name') or alert_id)
+                changed = True
+            else:
+                action_data = plan.get('action') or {}
+                duplicate = next((row for row in alerts if _same_price_alert(
+                    row, action_data.get('code'), action_data.get('dir'), action_data.get('price'))), None)
+                changed = duplicate is None
+                if changed:
+                    if len(alerts) >= PROFILE_LIST_LIMITS['alerts']:
+                        plan['status'] = 'stale'
+                        plan['requiresConfirmation'] = False
+                        plan['failure'] = '价格提醒已达到上限，请删除不需要的条件后重新创建。'
+                        plans[index] = plan
+                        data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                        _write_profile_unlocked(current)
+                        raise ValueError(plan['failure'])
+                    alerts.append({
+                        'id': alert_id,
+                        'code': action_data['code'],
+                        'name': action_data['name'],
+                        'dir': action_data['dir'],
+                        'price': action_data['price'],
+                        'triggered': False,
+                        'ts': int(now.timestamp() * 1000),
+                        'createdBy': 'whale_action_plan',
+                    })
+                else:
+                    alert_id = str(duplicate.get('id') or '')
+                    plan['action']['alertId'] = alert_id
+                direction_label = '上破' if action_data.get('dir') == 'up' else '下破'
+                monitor_enabled = normalize_monitor_config(data.get('background_monitor')).get('enabled') is True
+                summary = ('已保存价格提醒：%s %s %s' % (
+                    action_data.get('name'), direction_label, ('%g' % action_data.get('price')))
+                           if changed else '相同价格提醒已存在，未重复创建')
+                if not monitor_enabled:
+                    summary += '；后台监控尚未开启'
+            data['alerts'] = alerts
+            plan['status'] = 'executed'
+            plan['requiresConfirmation'] = False
+            plan['executedAt'] = now.isoformat(timespec='seconds')
+            plan['reversible'] = changed
+            plan['undoUntil'] = ((now + timedelta(seconds=CHAT_ACTION_UNDO_TTL_SECONDS)).isoformat(timespec='seconds')
+                                 if changed else None)
+            plan['afterEffectFingerprint'] = _price_alert_effect_fingerprint(data, alert_id)
+            receipt = {
+                'id': 'car_' + secrets.token_urlsafe(14), 'planId': plan_id,
+                'kind': 'execute', 'status': 'executed', 'at': plan['executedAt'],
+                'summary': summary, 'reversible': changed, 'undoUntil': plan['undoUntil'],
+                'alertId': alert_id, 'noChange': not changed,
+                'objectRef': 'price_alert:' + alert_id,
+                'beforeFingerprint': plan.get('scopeFingerprint'),
+                'afterFingerprint': plan['afterEffectFingerprint'],
+                'boundary': '只保存或删除价格观察条件；不连接账户、不读取持仓、不提交委托或交易。',
+            }
+            plan['receiptId'] = receipt['id']
+            plans[index] = plan
+            receipts.append(receipt)
+            data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+            data['chat_action_receipts'] = receipts[-PROFILE_LIST_LIMITS['chat_action_receipts']:]
+            saved = _write_profile_unlocked(current)
+            _monitor_wake.set()
+            return {'plan': _chat_plan_public(plan), 'receipt': receipt,
+                    'watchlist': _chat_watchlist(data.get('watchlist')),
+                    'alerts': _price_alerts(data.get('alerts')), 'profile': saved}
         if action_type in {'watch_add', 'watch_remove'}:
             watchlist = _chat_watchlist(data.get('watchlist'))
             if _chat_watch_fingerprint(watchlist) != plan.get('scopeFingerprint'):
@@ -2915,6 +4155,7 @@ def reset_attention_learning(kind=None, clear_history=False):
 
 DELIVERY_CHANNELS = {'desktop', 'epaper'}
 DELIVERY_STATUSES = {'delivered', 'failed', 'dismissed'}
+DELIVERY_RECEIPT_SCHEMA = 2
 
 
 def _delivery_preferences(data):
@@ -2970,8 +4211,153 @@ def _delivery_center_only_reason(item, preferences):
     return None
 
 
+def _delivery_class(item, preferences):
+    """Return the external interruption class without weakening hard boundaries."""
+    if item.get('kind') == 'price' and item.get('priority') == 'high':
+        return 'immediate'
+    learned = preferences.get('kindControls', {}).get(str(item.get('kind') or 'system')) or {}
+    if learned.get('delivery') == 'digest' or item.get('delivery') != 'immediate':
+        return 'digest'
+    return 'immediate'
+
+
+def _delivery_material_fingerprint(item):
+    """Identify the material state of an inbox item, not its read/done UI state."""
+    material = {
+        key: item.get(key) for key in (
+            'id', 'kind', 'priority', 'title', 'detail', 'reason', 'page',
+            'delivery', 'createdAt', 'expiresAt', 'sourceId', 'targetCode')
+    }
+    encoded = json.dumps(material, ensure_ascii=False, sort_keys=True,
+                         separators=(',', ':')).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()[:24]
+
+
+def _delivery_member_ref(item):
+    return {
+        'itemId': str(item.get('id') or '')[:160],
+        'materialFingerprint': _delivery_material_fingerprint(item),
+    }
+
+
+def _delivery_receipt_refs(receipt):
+    refs = receipt.get('memberRefs')
+    if isinstance(refs, list):
+        return [row for row in refs if isinstance(row, dict) and row.get('itemId')]
+    item_id = str(receipt.get('itemId') or '')
+    if item_id and not item_id.startswith('digest:'):
+        return [{'itemId': item_id,
+                 'materialFingerprint': str(receipt.get('materialFingerprint') or '')}]
+    return []
+
+
+def _delivery_receipt_covers(receipt, item):
+    item_id = str(item.get('id') or '')
+    fingerprint = _delivery_material_fingerprint(item)
+    for ref in _delivery_receipt_refs(receipt):
+        if str(ref.get('itemId') or '') != item_id:
+            continue
+        saved = str(ref.get('materialFingerprint') or '')
+        # Schema-1 receipts had no material fingerprint and retain their old once-only meaning.
+        return not saved or saved == fingerprint
+    return False
+
+
+def _delivery_receipt_blocks(receipt, item, now_ms):
+    if not _delivery_receipt_covers(receipt, item):
+        return False
+    status = receipt.get('status')
+    if status in {'delivered', 'dismissed', 'queued'}:
+        return True
+    if status == 'claimed' and now_ms < int(receipt.get('leaseUntil') or 0):
+        return True
+    if status == 'failed' and now_ms < int(receipt.get('retryAfter') or 0):
+        return True
+    return False
+
+
+def _delivery_digest_envelope(items, priority, now_ms):
+    ordered = sorted(items, key=lambda row: (-int(row.get('createdAt') or 0),
+                                             str(row.get('id') or '')))
+    refs = sorted((_delivery_member_ref(row) for row in ordered),
+                  key=lambda row: (row['itemId'], row['materialFingerprint']))
+    identity = json.dumps(refs, ensure_ascii=False, sort_keys=True,
+                          separators=(',', ':')).encode('utf-8')
+    digest_hash = hashlib.sha256(identity).hexdigest()[:24]
+    digest_id = 'digest:' + str(priority or 'medium')[:8] + ':' + digest_hash
+    counts = {}
+    for row in ordered:
+        kind = str(row.get('kind') or 'system')[:32]
+        counts[kind] = counts.get(kind, 0) + 1
+    labels = {
+        'phase': '阶段变化', 'move': '盘中异动', 'event': '事件影响',
+        'hypothesis_review': '假设复盘', 'research_watch': '研究值守',
+        'research_workflow_review': '研究复盘', 'routine': '主动日程',
+        'system': '系统更新',
+    }
+    parts = [f"{labels.get(kind, '其他事项')} {count}" for kind, count in sorted(counts.items())]
+    title = ('深脉重要摘要' if priority == 'high' else '深脉市场摘要') + f' · {len(ordered)} 项'
+    detail = ' · '.join(parts[:4]) or f'{len(ordered)} 项关注更新待核对'
+    start = min(int(row.get('createdAt') or now_ms) for row in ordered)
+    target_fingerprint = hashlib.sha256(('attention-digest\0' + digest_id).encode('utf-8')).hexdigest()[:24]
+    return {
+        'id': digest_id, 'kind': 'digest', 'priority': priority,
+        'title': title, 'detail': detail,
+        'reason': '多项非紧急关注更新已按你的摘要设置合并',
+        'page': 'overview', 'delivery': 'digest',
+        'createdAt': now_ms, 'windowStart': start, 'windowEnd': now_ms,
+        'memberCount': len(ordered), 'memberIds': [ref['itemId'] for ref in refs],
+        'memberRefs': refs, 'categoryCounts': counts,
+        'digestMembers': [json.loads(json.dumps(row, ensure_ascii=False)) for row in ordered[:3]],
+        'overflowCount': max(0, len(ordered) - 3),
+        'target': {
+            'page': 'overview', 'entityType': 'attention_digest',
+            'entityId': digest_id, 'view': 'attention_center',
+            'fingerprint': target_fingerprint,
+        },
+    }
+
+
+def _delivery_receipt_for_item(item, channel, consumer, now_ms, previous=None):
+    previous = previous or {}
+    item_id = str(item.get('id') or '')[:160]
+    is_digest = item.get('kind') == 'digest' and item_id.startswith('digest:')
+    fingerprint = _delivery_material_fingerprint(item)
+    refs = item.get('memberRefs') if is_digest else [_delivery_member_ref(item)]
+    receipt = {
+        'schema': DELIVERY_RECEIPT_SCHEMA,
+        'id': hashlib.sha256((channel + '\0' + item_id).encode('utf-8')).hexdigest()[:24],
+        'itemId': item_id, 'channel': channel, 'consumer': consumer,
+        'status': 'claimed', 'claimedAt': now_ms,
+        'leaseUntil': now_ms + 2 * 60 * 1000,
+        'attempts': int(previous.get('attempts') or 0) + 1,
+        'title': str(item.get('title') or '')[:80],
+        'page': str(item.get('page') or 'overview')[:24],
+        'kind': str(item.get('kind') or 'system')[:32],
+        'materialFingerprint': fingerprint,
+        'memberRefs': refs,
+        'memberIds': [str(row.get('itemId') or '') for row in refs],
+        'memberCount': len(refs),
+        'contentHash': hashlib.sha256(json.dumps(item, ensure_ascii=False, sort_keys=True,
+                                                separators=(',', ':')).encode('utf-8')).hexdigest(),
+        'snapshot': json.loads(json.dumps(item, ensure_ascii=False)),
+    }
+    if is_digest:
+        receipt.update({
+            'batchId': item_id,
+            'windowStart': int(item.get('windowStart') or now_ms),
+            'windowEnd': int(item.get('windowEnd') or now_ms),
+            'categoryCounts': dict(item.get('categoryCounts') or {}),
+        })
+    return receipt
+
+
 def _delivery_eligible(item, preferences, channel, now_ms=None):
     now_ms = int(now_ms or time.time() * 1000)
+    if attention_text_readable is not None and any(
+            str(item.get(key) or '').strip() and not attention_text_readable(item.get(key))
+            for key in ('title', 'detail', 'reason')):
+        return False, 'legacy_unreadable'
     if channel not in DELIVERY_CHANNELS or not preferences.get(channel):
         return False, 'channel_disabled'
     if int(item.get('createdAt') or 0) < int(preferences.get(channel + 'EnabledAt') or 0):
@@ -2989,10 +4375,9 @@ def _delivery_eligible(item, preferences, channel, now_ms=None):
         return False, 'priority'
     if item.get('kind') == 'price' and item.get('priority') == 'high':
         return True, 'user_price_alert'
-    learned = preferences.get('kindControls', {}).get(str(item.get('kind') or 'system')) or {}
-    if _delivery_quiet(preferences):
+    if _delivery_quiet(preferences, datetime.fromtimestamp(now_ms / 1000, BJC)):
         return False, 'quiet'
-    if learned.get('delivery') == 'digest' or item.get('delivery') != 'immediate':
+    if _delivery_class(item, preferences) == 'digest':
         due = int(item.get('createdAt') or 0) + preferences['systemDigestMinutes'] * 60 * 1000
         if now_ms < due:
             return False, 'digest_wait'
@@ -3000,7 +4385,7 @@ def _delivery_eligible(item, preferences, channel, now_ms=None):
 
 
 def claim_attention_delivery(channel, consumer='local'):
-    """Atomically lease one eligible reminder to one output channel."""
+    """Atomically lease an immediate item or one immutable digest envelope."""
     channel = str(channel or '').strip().lower()
     if channel not in DELIVERY_CHANNELS:
         raise ValueError('unsupported delivery channel')
@@ -3012,51 +4397,84 @@ def claim_attention_delivery(channel, consumer='local'):
         preferences = _delivery_preferences(data)
         receipts = [row for row in (data.get('delivery_receipts') or [])
                     if isinstance(row, dict)]
-        by_item = {str(row.get('itemId') or ''): row for row in receipts
-                   if row.get('channel') == channel}
+        channel_receipts = [row for row in receipts if row.get('channel') == channel]
+        inbox = [row for row in (data.get('attention_inbox') or [])
+                 if isinstance(row, dict) and row.get('id')]
+        inbox_by_id = {str(row.get('id')): row for row in inbox}
+
+        # A retry always reuses the frozen snapshot; newly arrived items cannot join it.
+        resumable = []
+        receipts_changed = False
+        for receipt in channel_receipts:
+            status = receipt.get('status')
+            due = (status == 'queued' or
+                   (status == 'claimed' and now_ms >= int(receipt.get('leaseUntil') or 0)) or
+                   (status == 'failed' and now_ms >= int(receipt.get('retryAfter') or 0)))
+            if not due or not isinstance(receipt.get('snapshot'), dict):
+                continue
+            refs = _delivery_receipt_refs(receipt)
+            valid = []
+            for ref in refs:
+                source = inbox_by_id.get(str(ref.get('itemId') or ''))
+                if source and not source.get('readAt') and not source.get('doneAt') and not (
+                        int(source.get('expiresAt') or 0) and now_ms >= int(source.get('expiresAt') or 0)):
+                    valid.append(source)
+            if refs and not valid:
+                receipt['status'] = 'dismissed'
+                receipt['acknowledgedAt'] = now_ms
+                receipt['dismissReason'] = 'all_members_obsolete'
+                receipt.pop('leaseUntil', None)
+                receipts_changed = True
+                continue
+            resumable.append(receipt)
+        if resumable:
+            previous = sorted(resumable, key=lambda row: int(row.get('claimedAt') or 0))[0]
+            item = json.loads(json.dumps(previous['snapshot'], ensure_ascii=False))
+            receipt = _delivery_receipt_for_item(item, channel, consumer, now_ms, previous)
+            receipts = [row for row in receipts if not (
+                row.get('channel') == channel and str(row.get('itemId') or '') == receipt['itemId'])]
+            receipts.append(receipt)
+            data['delivery_receipts'] = receipts[-PROFILE_LIST_LIMITS['delivery_receipts']:]
+            _write_profile_unlocked(current)
+            return {'item': item, 'receipt': receipt, 'channel': channel, 'enabled': True}
+
         candidates = []
         reasons = {}
-        for item in data.get('attention_inbox') or []:
-            if not isinstance(item, dict) or not item.get('id'):
-                continue
+        for item in inbox:
             eligible, reason = _delivery_eligible(item, preferences, channel, now_ms)
             reasons[reason] = reasons.get(reason, 0) + 1
             if not eligible:
                 continue
-            receipt = by_item.get(str(item['id']))
-            if receipt and receipt.get('status') in {'delivered', 'dismissed'}:
-                continue
-            if receipt and receipt.get('status') == 'claimed' and now_ms < int(receipt.get('leaseUntil') or 0):
-                continue
-            if receipt and receipt.get('status') == 'failed' and now_ms < int(receipt.get('retryAfter') or 0):
+            if any(_delivery_receipt_blocks(receipt, item, now_ms)
+                   for receipt in channel_receipts):
                 continue
             candidates.append(item)
         candidates.sort(key=lambda row: (
             0 if row.get('priority') == 'high' else 1 if row.get('priority') == 'medium' else 2,
             -int(row.get('createdAt') or 0)))
         if not candidates:
+            if receipts_changed:
+                data['delivery_receipts'] = receipts[-PROFILE_LIST_LIMITS['delivery_receipts']:]
+                _write_profile_unlocked(current)
             return {'item': None, 'channel': channel, 'reasons': reasons,
                     'enabled': preferences.get(channel) is True}
-        item = candidates[0]
+        if _delivery_class(candidates[0], preferences) == 'immediate':
+            item = candidates[0]
+        else:
+            priority = str(candidates[0].get('priority') or 'medium')
+            bucket = [row for row in candidates if str(row.get('priority') or 'medium') == priority]
+            item = _delivery_digest_envelope(bucket, priority, now_ms)
         item_id = str(item['id'])[:160]
-        previous = by_item.get(item_id) or {}
-        receipt_id = hashlib.sha256((channel + '\0' + item_id).encode('utf-8')).hexdigest()[:24]
-        receipt = {
-            'id': receipt_id, 'itemId': item_id, 'channel': channel,
-            'consumer': consumer, 'status': 'claimed', 'claimedAt': now_ms,
-            'leaseUntil': now_ms + 2 * 60 * 1000,
-            'attempts': int(previous.get('attempts') or 0) + 1,
-            'title': str(item.get('title') or '')[:80],
-            'page': str(item.get('page') or 'overview')[:24],
-            'kind': str(item.get('kind') or 'system')[:32],
-        }
+        previous = next((row for row in channel_receipts
+                         if str(row.get('itemId') or '') == item_id), {})
+        receipt = _delivery_receipt_for_item(item, channel, consumer, now_ms, previous)
         receipts = [row for row in receipts if not (
             row.get('channel') == channel and str(row.get('itemId') or '') == item_id)]
         receipts.append(receipt)
         data['delivery_receipts'] = receipts[-PROFILE_LIST_LIMITS['delivery_receipts']:]
         _write_profile_unlocked(current)
         delivered_item = json.loads(json.dumps(item, ensure_ascii=False))
-        if build_attention_triage is not None:
+        if item.get('kind') != 'digest' and build_attention_triage is not None:
             triage = build_attention_triage(data.get('attention_inbox') or [], now_ms)
             group = next((row for row in (triage.get('groups') or [])
                           if item_id in {str(value or '') for value in (row.get('memberIds') or [])}), None)
@@ -3064,8 +4482,8 @@ def claim_attention_delivery(channel, consumer='local'):
                 delivered_item['target'] = group['target']
                 delivered_item['attentionGroupId'] = group.get('id')
                 delivered_item['disposition'] = group.get('disposition')
-        return {'item': delivered_item,
-                'receipt': receipt, 'channel': channel, 'enabled': True}
+        return {'item': delivered_item, 'receipt': receipt, 'reasons': reasons,
+                'channel': channel, 'enabled': True}
 
 
 def acknowledge_attention_delivery(channel, item_id, status='delivered', consumer='local', error=''):
@@ -3147,24 +4565,30 @@ def attention_delivery_status():
         if reason:
             held_reasons[reason] = held_reasons.get(reason, 0) + 1
     summary = {}
+    now_ms = int(time.time() * 1000)
     for channel in sorted(DELIVERY_CHANNELS):
         rows = [row for row in receipts if row.get('channel') == channel]
         pending = sum(1 for item in (data.get('attention_inbox') or [])
                       if isinstance(item, dict) and _delivery_eligible(item, prefs, channel)[0]
-                      and not any(row.get('itemId') == item.get('id')
-                                  and row.get('status') in {'delivered', 'dismissed'} for row in rows))
+                      and not any(_delivery_receipt_blocks(row, item, now_ms) for row in rows))
+        delivered_rows = [row for row in rows if row.get('status') == 'delivered']
+        last = dict(rows[-1]) if rows else None
+        if last:
+            last.pop('snapshot', None)
         summary[channel] = {
             'enabled': prefs.get(channel) is True,
             'pending': pending,
-            'delivered': sum(1 for row in rows if row.get('status') == 'delivered'),
+            'delivered': len(delivered_rows),
+            'deliveredMembers': sum(int(row.get('memberCount') or 1) for row in delivered_rows),
             'failed': sum(1 for row in rows if row.get('status') == 'failed'),
-            'last': rows[-1] if rows else None,
+            'last': last,
         }
     items = {str(row.get('id') or ''): row for row in (data.get('attention_inbox') or [])
              if isinstance(row, dict) and row.get('id')}
     recent = []
     for receipt in receipts[-40:][::-1]:
         row = dict(receipt)
+        row.pop('snapshot', None)
         item = items.get(str(row.get('itemId') or '')) or {}
         row['title'] = row.get('title') or str(item.get('title') or '')[:80]
         row['page'] = row.get('page') or str(item.get('page') or 'overview')[:24]
@@ -3173,7 +4597,7 @@ def attention_delivery_status():
     return {
         'channels': summary, 'recent': recent,
         'heldInCenter': sum(held_reasons.values()), 'heldReasons': held_reasons,
-        'policy': 'explicit-opt-in-per-channel-once-center-only-never-leaves-inbox',
+        'policy': 'explicit-opt-in-immutable-digest-per-channel-center-only-never-leaves-inbox',
     }
 
 
@@ -3485,9 +4909,9 @@ def process_observation_rules_once(now=None, quote_loader=None, emotion_loader=N
             'triggered': triggered, 'outcomes': outcomes}
 
 
-def observation_rules_status(data=None):
+def observation_rules_status(data=None, current=None):
     source = data if isinstance(data, dict) else (load_profile().get('data') or {})
-    current = now_bj()
+    current = current if isinstance(current, datetime) else now_bj()
     rules = []
     for raw in source.get('observation_rules') or []:
         if not isinstance(raw, dict):
@@ -3551,7 +4975,9 @@ def mutate_observation_rule(rule_id, action, fingerprint=''):
     return {'profile': saved, 'status': observation_rules_status(saved.get('data')), 'rule': rule}
 
 
-def commit_background_alert(alert_id, quote, triggered_at=None):
+def commit_background_alert(alert_id, quote, triggered_at=None,
+                            expected_fingerprint=None, expected_code=None,
+                            source='background-monitor'):
     """Atomically mark one alert and publish its matching attention item."""
     clean_id = str(alert_id or '').strip()[:160]
     price = quote.get('price') if isinstance(quote, dict) else None
@@ -3559,13 +4985,24 @@ def commit_background_alert(alert_id, quote, triggered_at=None):
         price = float(price)
     except (TypeError, ValueError):
         return None
+    if not math.isfinite(price) or price <= 0 or price > 1_000_000_000:
+        return None
     timestamp = int(triggered_at or time.time() * 1000)
+    trigger_source = source if source in {'background-monitor', 'page-server-check'} else 'background-monitor'
     with _profile_lock:
         current = _read_profile_unlocked()
         alerts = current['data'].get('alerts') or []
         target = next((row for row in alerts if isinstance(row, dict)
                        and str(row.get('id') or '') == clean_id and not row.get('triggered')), None)
         if not target:
+            return None
+        canonical_target = _price_alerts([target])
+        if not canonical_target:
+            return None
+        if (expected_fingerprint
+                and _chat_hash(canonical_target[0]) != str(expected_fingerprint)):
+            return None
+        if expected_code and normalize_code(str(target.get('code') or '')) != normalize_code(str(expected_code)):
             return None
         try:
             threshold = float(target.get('price'))
@@ -3578,7 +5015,7 @@ def commit_background_alert(alert_id, quote, triggered_at=None):
         target['triggered'] = True
         target['triggered_at'] = timestamp
         target['triggered_price'] = price
-        target['triggered_by'] = 'background-monitor'
+        target['triggered_by'] = trigger_source
         name = str(target.get('name') or target.get('code') or '关注标的')[:80]
         verb = '上破' if direction == 'up' else '下破'
         item = {
@@ -3587,7 +5024,9 @@ def commit_background_alert(alert_id, quote, triggered_at=None):
             'kind': 'price',
             'priority': 'high',
             'title': '%s 已%s %.2f' % (name, verb, threshold),
-            'detail': '现价 %.2f；本机后台监控在页面关闭后检测到你设置的价格条件。' % price,
+            'detail': (('现价 %.2f；本机后台监控在页面关闭后检测到你设置的价格条件。' % price)
+                       if trigger_source == 'background-monitor'
+                       else ('现价 %.2f；你打开工作台时，服务端复核到价格条件已经达到。' % price)),
             'reason': '你为 %s 设置了%s %.2f 的提醒' % (name, verb, threshold),
             'page': 'watch',
             'delivery': 'immediate',
@@ -3619,7 +5058,10 @@ def process_background_alerts_once(now=None, quote_loader=None):
         try:
             quote = cached('quote_' + code, 4, lambda c=code: loader(c))
             checked += 1
-            if commit_background_alert(alert.get('id'), quote):
+            canonical = _price_alerts([alert])
+            fingerprint = _chat_hash(canonical[0]) if canonical else None
+            if commit_background_alert(alert.get('id'), quote,
+                                       expected_fingerprint=fingerprint, expected_code=code):
                 triggered += 1
         except Exception as exc:
             errors.append('%s: %s' % (code, str(exc)[:120]))
@@ -3629,6 +5071,51 @@ def process_background_alerts_once(now=None, quote_loader=None):
         'state': 'monitoring' if pending else 'idle_no_alerts',
         'errors': errors[:5],
     }
+
+
+def check_price_alert(alert_id, current=None, quote_loader=None):
+    """Recheck one saved condition using a server-side quote and atomic commit."""
+    now = current if isinstance(current, datetime) else now_bj()
+    profile = load_profile()
+    alerts = _price_alerts((profile.get('data') or {}).get('alerts'))
+    target = next((row for row in alerts if row.get('id') == str(alert_id or '')
+                   and row.get('triggered') is not True), None)
+    if not target:
+        return {'triggered': False, 'alerts': alerts,
+                'profileRevision': int(profile.get('revision') or 0)}
+    if _market_session_label(now) != 'OPEN':
+        return {'triggered': False, 'alerts': alerts, 'state': 'paused_market_closed',
+                'profileRevision': int(profile.get('revision') or 0)}
+    code = target['code']
+    loader = quote_loader or quote_with_fallback
+    quote = cached('quote_' + code, 4, lambda: loader(code))
+    saved = commit_background_alert(
+        target['id'], quote, int(now.timestamp() * 1000),
+        expected_fingerprint=_chat_hash(target), expected_code=code,
+        source='page-server-check')
+    latest = saved if saved else load_profile()
+    return {
+        'triggered': saved is not None,
+        'alerts': _price_alerts((latest.get('data') or {}).get('alerts')),
+        'profileRevision': int(latest.get('revision') or 0),
+    }
+
+
+def migrate_price_alerts(value):
+    """One-time localStorage import; after this the server is authoritative."""
+    with _profile_lock:
+        current = _read_profile_unlocked()
+        if 'alerts' in current['data']:
+            return {'alerts': _price_alerts(current['data'].get('alerts')),
+                    'profileRevision': int(current.get('revision') or 0), 'noChange': True}
+        imported = _price_alerts(value)
+        if not imported:
+            return {'alerts': [], 'profileRevision': int(current.get('revision') or 0),
+                    'noChange': True}
+        current['data']['alerts'] = imported
+        saved = _write_profile_unlocked(current)
+        return {'alerts': _price_alerts(saved['data'].get('alerts')),
+                'profileRevision': int(saved.get('revision') or 0), 'noChange': False}
 
 
 def background_monitor_status():
@@ -3799,6 +5286,8 @@ def parse_service_intent(text, profile=None):
     clean = ' '.join(str(text or '').strip().split())[:300]
     if not clean:
         raise ValueError('请先描述你希望深脉如何主动服务')
+    if re.search(r'跳过|略过|这次不做|暂停到|到明早|立即恢复|今天.{0,12}(先别|别|不要|暂停|停止)', clean):
+        raise ValueError('这是临时日程控制，请使用待确认的临时行动单，不能改写长期服务开关')
     data = profile if isinstance(profile, dict) else (load_profile().get('data') or {})
     current_routine = normalize_routine_config(data.get('market_routine'))
     current_prefs = data.get('attention_preferences') or {}
@@ -3868,39 +5357,14 @@ def parse_service_intent(text, profile=None):
     return {
         'schema': 1, 'input': clean, 'confidence': min(0.98, 0.45 + len(understood) * 0.13),
         'understood': understood, 'unresolved': unresolved, 'changes': changes, 'draft': draft,
+        'patch': {'routineTasks': routine_patch, 'attentionPreferences': prefs_patch},
         'requires_confirmation': True,
         'boundary': '这只是本机规则草稿；确认前不会修改设置，也不会更改自选或执行交易。',
     }
 
 
 def apply_service_plan_draft(draft, confirmed=False):
-    if confirmed is not True:
-        raise ValueError('必须由用户明确确认后才能应用服务草稿')
-    if not isinstance(draft, dict):
-        raise ValueError('服务草稿格式无效')
-    data = load_profile().get('data') or {}
-    routine_source = draft.get('marketRoutine') if isinstance(draft.get('marketRoutine'), dict) else {}
-    routine = normalize_routine_config(routine_source)
-    previous = normalize_routine_config(data.get('market_routine'))
-    if not isinstance(routine_source, dict) or 'delivery' not in routine_source:
-        routine['delivery'] = previous.get('delivery') or 'digest'
-    routine['enabled_at'] = (previous.get('enabled_at') or now_bj().isoformat(timespec='seconds')) if routine['enabled'] else None
-    routine['paused_until'] = previous.get('paused_until')
-
-    preferences = json.loads(json.dumps(data.get('attention_preferences') or {}, ensure_ascii=False))
-    patch = draft.get('attentionPreferences') if isinstance(draft.get('attentionPreferences'), dict) else {}
-    allowed = {'mode', 'quietEnabled', 'quietStart', 'quietEnd'}
-    for key in allowed:
-        if key in patch:
-            preferences[key] = patch[key]
-    if preferences.get('mode') not in {'balanced', 'high_only', 'center_only'}:
-        preferences['mode'] = 'balanced'
-    preferences['quietEnabled'] = preferences.get('quietEnabled') is not False
-    preferences['quietStart'] = _valid_clock(preferences.get('quietStart'), '22:30')
-    preferences['quietEnd'] = _valid_clock(preferences.get('quietEnd'), '08:00')
-    saved = save_profile({'market_routine': routine, 'attention_preferences': preferences})
-    _routine_wake.set()
-    return saved
+    raise ValueError('旧版服务草稿不能直接应用；请重新生成服务行动单并确认')
 
 
 def _routine_due_kind(current, calendar_loader=None):
@@ -3918,7 +5382,21 @@ def _routine_due_kind(current, calendar_loader=None):
     return None
 
 
-def _routine_occurrences(start, days=8):
+def _routine_trade_dates(start, days=8):
+    """Resolve the potentially slow market calendar before taking profile locks."""
+    base = start.astimezone(BJC)
+    dates = set()
+    for offset in range(days):
+        day = (base + timedelta(days=offset)).date()
+        if day.weekday() >= 5:
+            continue
+        anchor = datetime(day.year, day.month, day.day, 8, 0, tzinfo=BJC)
+        if market_calendar_info(anchor).get('is_trade_date'):
+            dates.add(day.isoformat())
+    return dates
+
+
+def _routine_occurrences(start, days=8, trade_dates=None):
     windows = (
         ('pre_market', 8, 45),
         ('intraday', 10, 15),
@@ -3929,8 +5407,12 @@ def _routine_occurrences(start, days=8):
         day = (base + timedelta(days=offset)).date()
         if day.weekday() >= 5:
             continue
-        anchor = datetime(day.year, day.month, day.day, 8, 0, tzinfo=BJC)
-        if not market_calendar_info(anchor).get('is_trade_date'):
+        if trade_dates is not None:
+            is_trade_date = day.isoformat() in trade_dates
+        else:
+            anchor = datetime(day.year, day.month, day.day, 8, 0, tzinfo=BJC)
+            is_trade_date = market_calendar_info(anchor).get('is_trade_date')
+        if not is_trade_date:
             continue
         for kind, hour, minute in windows:
             yield kind, datetime(day.year, day.month, day.day, hour, minute, tzinfo=BJC)
@@ -3955,25 +5437,221 @@ def _routine_is_paused(config, current=None):
         return False
 
 
-def next_routine_service(current=None, config=None, profile=None):
+def _routine_authorization_claim(config, kind, current):
+    """Freeze the user-controlled scope before a potentially slow source read."""
+    cfg = normalize_routine_config(config)
+    service_date = current.astimezone(BJC).strftime('%Y-%m-%d')
+    clean_kind = str(kind or '')[:40]
+    return {
+        'kind': clean_kind,
+        'serviceDate': service_date,
+        'receiptId': 'routine:%s:%s' % (clean_kind, service_date),
+        'scopeFingerprint': _chat_hash({
+            'enabled': cfg['enabled'],
+            'tasks': cfg['tasks'],
+            'delivery': cfg['delivery'],
+            'enabledAt': cfg.get('enabled_at'),
+            'pausedUntil': cfg.get('paused_until'),
+        }),
+    }
+
+
+def _routine_claim_is_current(data, claim, current):
+    if not isinstance(claim, dict):
+        return True
+    cfg = normalize_routine_config((data or {}).get('market_routine'))
+    fresh = _routine_authorization_claim(cfg, claim.get('kind'), current)
+    if fresh['serviceDate'] != claim.get('serviceDate'):
+        return False
+    if fresh['receiptId'] != claim.get('receiptId'):
+        return False
+    if fresh['scopeFingerprint'] != claim.get('scopeFingerprint'):
+        return False
+    return bool(cfg['enabled'] and cfg['tasks'].get(claim.get('kind'))
+                and not _routine_is_paused(cfg, current))
+
+
+def next_routine_service(current=None, config=None, profile=None, kind=None, trade_dates=None):
     now = (current or now_bj()).astimezone(BJC)
     cfg = config or load_routine_config()
+    requested_kind = str(kind or '').strip()
+    if requested_kind and requested_kind not in ROUTINE_LABELS:
+        return None
     if _routine_is_paused(cfg, now):
         return None
     receipts = _routine_receipt_ids(profile)
-    due = _routine_due_kind(now)
-    if due and cfg['tasks'].get(due):
+    due = _routine_due_kind(
+        now,
+        (lambda value: {'is_trade_date': value.astimezone(BJC).date().isoformat() in trade_dates})
+        if trade_dates is not None else None)
+    if due and (not requested_kind or due == requested_kind) and cfg['tasks'].get(due):
         receipt_id = 'routine:%s:%s' % (due, now.strftime('%Y-%m-%d'))
         if receipt_id not in receipts:
             return {'kind': due, 'label': ROUTINE_LABELS[due],
                     'at': now.isoformat(timespec='minutes'), 'due_now': True}
-    for kind, at in _routine_occurrences(now):
-        if not cfg['tasks'].get(kind) or at < now:
+    for kind, at in _routine_occurrences(now, trade_dates=trade_dates):
+        if ((requested_kind and kind != requested_kind)
+                or not cfg['tasks'].get(kind) or at < now):
             continue
         receipt_id = 'routine:%s:%s' % (kind, at.strftime('%Y-%m-%d'))
         if receipt_id not in receipts:
             return {'kind': kind, 'label': ROUTINE_LABELS[kind], 'at': at.isoformat(timespec='minutes')}
     return None
+
+
+def parse_routine_control_intent(text, profile=None, current=None, trade_dates=None):
+    """Create a non-mutating temporary routine-control preview from user text."""
+    clean = ' '.join(str(text or '').strip().split())[:300]
+    if not clean:
+        raise ValueError('请先说明要暂停、恢复还是跳过哪次主动日程')
+    now = (current or now_bj()).astimezone(BJC)
+    data = profile if isinstance(profile, dict) else (load_profile().get('data') or {})
+    cfg = normalize_routine_config(data.get('market_routine'))
+    mentions_scope = bool(re.search(r'主动服务|主动日程|日程|盘前|盘中|盘后|收盘|复盘', clean))
+    target_kind = ('close_review' if re.search(r'盘后|收盘|复盘', clean) else
+                   'intraday' if '盘中' in clean else
+                   'pre_market' if '盘前' in clean else None)
+    generic_silence = bool(re.search(r'(今天|暂时|先).{0,5}(别|不要|停止).{0,4}(提醒|推送|打扰)', clean))
+    if generic_silence and not mentions_scope:
+        raise ValueError('“今天别提醒”可能指主动日程或全部提醒；请说“暂停主动日程到明早”。价格提醒和研究值守不会被一并关闭。')
+
+    operation = None
+    if re.search(r'跳过|略过|这次不做|下一次.{0,6}(不要|不做|取消)', clean):
+        operation = 'skip_next'
+    elif re.search(r'恢复|继续|重新开启', clean):
+        operation = 'resume'
+    elif re.search(r'暂停|到明早.{0,5}(别|不要|停止)|今天.{0,6}(别|不要|停止)', clean):
+        operation = 'pause_until_morning'
+    if not operation:
+        raise ValueError('没有识别出临时控制；请说“跳过下一次复盘”“暂停主动日程到明早”或“恢复主动日程”')
+
+    # A pause naming one routine slot is a one-occurrence skip, never permission
+    # to pause the other slots.  Only an unqualified proactive-routine pause is global.
+    if operation == 'pause_until_morning' and target_kind:
+        operation = 'skip_next'
+
+    if operation != 'resume' and not mentions_scope:
+        raise ValueError('请明确这是主动日程操作，例如“暂停主动日程到明早”')
+    if operation == 'resume' and not mentions_scope:
+        if clean != '立即恢复':
+            raise ValueError('请说明要恢复哪项服务，例如“恢复主动日程”；价格提醒和研究值守不会被一并改动')
+        if not _routine_is_paused(cfg, now):
+            raise ValueError('请说明要恢复哪项服务；当前主动日程并未暂停')
+
+    before = _routine_control_scope(data)
+    if operation == 'pause_until_morning':
+        if not cfg['enabled']:
+            return {'input': clean, 'operation': operation, 'noChange': True,
+                    'title': '主动日程尚未开启',
+                    'detail': '当前没有已开启的盘前、盘中或收盘日程，因此无需暂停。',
+                    'beforeState': before}
+        tomorrow = now + timedelta(days=1)
+        until = tomorrow.replace(hour=8, minute=0, second=0, microsecond=0)
+        if _routine_is_paused(cfg, now) and _chat_iso(cfg.get('paused_until')) == until:
+            return {'input': clean, 'operation': operation, 'noChange': True,
+                    'title': '主动日程已经暂停',
+                    'detail': '已暂停至 %s，不会重复修改。' % until.strftime('%m/%d %H:%M'),
+                    'pausedUntil': until.isoformat(timespec='minutes'), 'beforeState': before}
+        return {
+            'input': clean, 'operation': operation, 'noChange': False,
+            'title': '暂停主动日程到明早',
+            'detail': ('确认后，盘前、盘中和收盘日程暂停至 %s；不撤回已有提醒，'
+                       '不影响价格条件、研究值守、事件雷达或 AI 授权。') % until.strftime('%m/%d %H:%M'),
+            'pausedUntil': until.isoformat(timespec='minutes'), 'beforeState': before,
+        }
+    if operation == 'resume':
+        if not _routine_is_paused(cfg, now):
+            return {'input': clean, 'operation': operation, 'noChange': True,
+                    'title': '主动日程当前未暂停',
+                    'detail': '没有需要恢复的主动日程；不会补跑已经错过的服务。',
+                    'beforeState': before}
+        next_after_resume = next_routine_service(
+            now, dict(cfg, paused_until=None), data, trade_dates=trade_dates)
+        next_text = (('%s %s' % (str(next_after_resume['at'])[5:16].replace('T', ' '),
+                                 next_after_resume['label'])) if next_after_resume else '暂无下一次服务')
+        return {
+            'input': clean, 'operation': operation, 'noChange': False,
+            'title': '恢复主动日程',
+            'detail': ('确认后移除临时暂停；不会补跑已错过时段。下一次：%s。'
+                       '不改变长期任务、投递渠道或其他提醒。') % next_text,
+            'nextService': next_after_resume, 'beforeState': before,
+        }
+
+    target = next_routine_service(now, cfg, data, target_kind, trade_dates=trade_dates)
+    if not target:
+        label = ROUTINE_LABELS.get(target_kind, '主动日程')
+        raise ValueError('未找到已开启且尚未执行的下一次%s；没有修改设置。' % label)
+    if (target_kind and re.search(r'今天|今日|到明早', clean)
+            and str(target.get('at') or '')[:10] != now.strftime('%Y-%m-%d')):
+        raise ValueError('今天的%s已经结束，没有改动；如需影响下个交易日，请明确说“跳过下一次%s”' % (
+            target['label'], target['label']))
+    service_day = str(target.get('at') or '')[:10]
+    occurrence_id = 'routine:%s:%s' % (target['kind'], service_day)
+    return {
+        'input': clean, 'operation': operation, 'noChange': False,
+        'title': '跳过下一次%s' % target['label'],
+        'detail': ('确认后只跳过 %s 的%s；之后的日程仍正常。'
+                   '不改变长期任务、投递渠道或其他提醒。') % (
+                       str(target['at'])[5:16].replace('T', ' '), target['label']),
+        'target': dict(target, occurrenceId=occurrence_id), 'beforeState': before,
+    }
+
+
+def _apply_routine_control_unlocked(data, action, current=None, trade_dates=None):
+    """Apply a server-owned temporary action while the caller holds _profile_lock."""
+    now = (current or now_bj()).astimezone(BJC)
+    cfg = normalize_routine_config(data.get('market_routine'))
+    operation = str((action or {}).get('operation') or '')
+    if operation == 'pause_until_morning':
+        paused_until = _chat_iso((action or {}).get('pausedUntil'))
+        if not cfg['enabled'] or not paused_until or paused_until <= now:
+            raise ValueError('暂停目标已经变化，没有执行旧安排，请重新确认。')
+        cfg['paused_until'] = paused_until.astimezone(BJC).isoformat(timespec='minutes')
+        data['market_routine'] = cfg
+        return '已暂停主动日程至 %s；期间盘前、盘中和收盘日程不运行' % paused_until.astimezone(BJC).strftime('%m/%d %H:%M')
+    if operation == 'resume':
+        if not _routine_is_paused(cfg, now):
+            raise ValueError('主动日程暂停状态已经变化，没有执行旧安排，请重新确认。')
+        cfg['paused_until'] = None
+        data['market_routine'] = cfg
+        next_service = next_routine_service(now, cfg, data, trade_dates=trade_dates)
+        suffix = ('；下一次为 %s %s' % (str(next_service['at'])[5:16].replace('T', ' '),
+                                       next_service['label'])) if next_service else '；暂无下一次服务'
+        return '已恢复主动日程，不补跑已错过时段' + suffix
+    if operation == 'skip_next':
+        target = (action or {}).get('target') if isinstance((action or {}).get('target'), dict) else {}
+        kind = str(target.get('kind') or '')
+        expected = next_routine_service(now, cfg, data, kind, trade_dates=trade_dates)
+        service_day = str(expected.get('at') or '')[:10] if expected else ''
+        occurrence_id = 'routine:%s:%s' % (kind, service_day)
+        if not expected or occurrence_id != target.get('occurrenceId'):
+            raise ValueError('下一次日程已经变化，没有执行旧安排，请重新确认。')
+        skips = [row for row in (data.get('routine_skips') or [])
+                 if isinstance(row, dict) and row.get('id') != occurrence_id]
+        skips.append({'id': occurrence_id, 'kind': kind, 'serviceDate': service_day,
+                      'skippedAt': now.isoformat(timespec='seconds')})
+        data['routine_skips'] = skips[-PROFILE_LIST_LIMITS['routine_skips']:]
+        return '已跳过 %s %s；之后的日程仍正常' % (
+            str(expected['at'])[5:16].replace('T', ' '), expected['label'])
+    raise ValueError('不支持的临时日程操作')
+
+
+def _restore_routine_control_unlocked(data, before, action):
+    cfg = normalize_routine_config(data.get('market_routine'))
+    operation = str((action or {}).get('operation') or '')
+    if operation == 'skip_next':
+        target = (action or {}).get('target') if isinstance((action or {}).get('target'), dict) else {}
+        target_id = str(target.get('occurrenceId') or '')
+        before_skip = next((row for row in (before or {}).get('routineSkips') or []
+                            if isinstance(row, dict) and row.get('id') == target_id), None)
+        skips = [row for row in (data.get('routine_skips') or [])
+                 if isinstance(row, dict) and row.get('id') != target_id]
+        if before_skip:
+            skips.append(before_skip)
+        data['routine_skips'] = skips[-PROFILE_LIST_LIMITS['routine_skips']:]
+        return
+    cfg['paused_until'] = before.get('pausedUntil') if isinstance(before, dict) else None
+    data['market_routine'] = cfg
 
 
 def routine_timeline(current=None, config=None, profile=None, limit=6):
@@ -4010,30 +5688,34 @@ def routine_timeline(current=None, config=None, profile=None, limit=6):
 def mutate_routine_action(action, current=None):
     now = (current or now_bj()).astimezone(BJC)
     clean_action = str(action or '').strip()
-    data = load_profile().get('data') or {}
-    cfg = normalize_routine_config(data.get('market_routine'))
-    patch = {}
-    if clean_action == 'pause_until_morning':
-        tomorrow = now + timedelta(days=1)
-        cfg['paused_until'] = tomorrow.replace(hour=8, minute=0, second=0, microsecond=0).isoformat(timespec='minutes')
-        patch['market_routine'] = cfg
-    elif clean_action == 'resume':
-        cfg['paused_until'] = None
-        patch['market_routine'] = cfg
-    elif clean_action == 'skip_next':
-        next_service = next_routine_service(now, cfg, data)
-        if not next_service:
-            raise ValueError('当前没有可跳过的下一次服务')
-        service_day = next_service['at'][:10]
-        item_id = 'routine:%s:%s' % (next_service['kind'], service_day)
-        skips = [row for row in (data.get('routine_skips') or [])
-                 if isinstance(row, dict) and row.get('id') != item_id]
-        skips.append({'id': item_id, 'kind': next_service['kind'], 'serviceDate': service_day,
-                      'skippedAt': now.isoformat(timespec='seconds')})
-        patch['routine_skips'] = skips
-    else:
-        raise ValueError('不支持的主动服务操作')
-    saved = save_profile(patch)
+    trade_dates = (_routine_trade_dates(now)
+                   if clean_action in {'skip_next', 'resume'} else None)
+    with _profile_lock:
+        current_profile = _read_profile_unlocked()
+        data = current_profile['data']
+        cfg = normalize_routine_config(data.get('market_routine'))
+        if clean_action == 'pause_until_morning':
+            tomorrow = now + timedelta(days=1)
+            normalized_action = {
+                'operation': clean_action,
+                'pausedUntil': tomorrow.replace(
+                    hour=8, minute=0, second=0, microsecond=0).isoformat(timespec='minutes'),
+            }
+        elif clean_action == 'resume':
+            normalized_action = {'operation': clean_action}
+        elif clean_action == 'skip_next':
+            target = next_routine_service(now, cfg, data, trade_dates=trade_dates)
+            if not target:
+                raise ValueError('当前没有可跳过的下一次服务')
+            service_day = target['at'][:10]
+            normalized_action = {
+                'operation': clean_action,
+                'target': dict(target, occurrenceId='routine:%s:%s' % (target['kind'], service_day)),
+            }
+        else:
+            raise ValueError('不支持的主动服务操作')
+        _apply_routine_control_unlocked(data, normalized_action, now, trade_dates=trade_dates)
+        saved = _write_profile_unlocked(current_profile)
     _routine_wake.set()
     return saved
 
@@ -4329,13 +6011,49 @@ def preview_routine_trial(kind, current=None, emotion_loader=None):
     return result
 
 
-def confirm_routine_trial(trial_id, expected_revision=None, confirmed=False):
-    """Turn a fresh, user-viewed trial into one center-only persistent authorization."""
+def confirm_routine_trial(trial_id, expected_revision=None, confirmed=False,
+                          parent_plan_id=None, client_request_id=None):
+    """Authorize one trial step and advance the same parent service action plan."""
     if confirmed is not True:
         raise ValueError('必须看过试运行结果并明确确认后才能持续开启')
+    trial_id = str(trial_id or '').strip()[:160]
+    parent_plan_id = str(parent_plan_id or '').strip()[:120] or None
+    client_request_id = str(client_request_id or '').strip()[:100] or None
+    if parent_plan_id and not client_request_id:
+        raise ValueError('服务行动单试运行需要请求标识')
+
+    def replay_from(profile):
+        if not client_request_id:
+            return None
+        data = profile.get('data') or {}
+        existing = next((row for row in reversed(data.get('routine_authorization_receipts') or [])
+                         if isinstance(row, dict)
+                         and row.get('clientRequestId') == client_request_id), None)
+        if not existing:
+            return None
+        if (existing.get('trialId') != trial_id
+                or (existing.get('parentPlanId') or None) != parent_plan_id):
+            raise ValueError('这个请求标识已经用于另一项试运行授权')
+        plan = next((row for row in data.get('chat_action_plans') or []
+                     if isinstance(row, dict) and row.get('id') == parent_plan_id), None)
+        return profile, existing, _chat_plan_public(plan) if plan else None
+
+    replay = replay_from(load_profile())
+    if replay:
+        saved, receipt, public_plan = replay
+        return {'profileRevision': int(saved.get('revision') or 0),
+                'routine': market_routine_status(), 'authorizationReceipt': receipt,
+                'plan': public_plan, 'replayed': True}
+
     with _routine_trial_lock:
-        trial = _routine_trials.pop(str(trial_id or ''), None)
+        trial = _routine_trials.pop(trial_id, None)
     if not trial:
+        replay = replay_from(load_profile())
+        if replay:
+            saved, receipt, public_plan = replay
+            return {'profileRevision': int(saved.get('revision') or 0),
+                    'routine': market_routine_status(), 'authorizationReceipt': receipt,
+                    'plan': public_plan, 'replayed': True}
         raise ValueError('试运行凭证不存在或已经使用，请重新试一次')
     if time.time() - float(trial.get('createdEpoch') or 0) > ROUTINE_TRIAL_TTL_SECONDS:
         raise ValueError('试运行结果已过期，请用当前数据重新试一次')
@@ -4346,58 +6064,155 @@ def confirm_routine_trial(trial_id, expected_revision=None, confirmed=False):
     if expected_revision is not None and int(expected_revision) != expected:
         raise ValueError('试运行档案版本不一致，请重新试一次')
     now = now_bj()
+    public_plan = None
+    action_receipt = None
     with _profile_lock:
         current = _read_profile_unlocked()
-        if int(current.get('revision') or 0) != expected:
-            raise ValueError('用户档案已变化，请重新试一次再确认')
-        data = current.setdefault('data', {})
-        config = normalize_routine_config(data.get('market_routine'))
-        if config.get('tasks', {}).get(kind) is True:
-            raise ValueError('%s已经持续开启' % ROUTINE_LABELS[kind])
-        config['tasks'][kind] = True
-        config['enabled'] = True
-        config['delivery'] = 'center_only'
-        config['enabled_at'] = config.get('enabled_at') or now.isoformat(timespec='seconds')
-        next_service = next_routine_service(now, config, data)
-        created = int(now.timestamp() * 1000)
-        receipt = {
-            'id': 'routine-authorization:%s:%d' % (kind, created),
-            'action': 'enabled_after_trial',
-            'status': 'active',
-            'routineKind': kind,
-            'routineLabel': ROUTINE_LABELS[kind],
-            'delivery': 'center_only',
-            'trialId': str(trial.get('trialId') or '')[:160],
-            'trialOutputFingerprint': str(trial.get('outputFingerprint') or '')[:80],
-            'createdAt': created,
-            'nextRunAt': next_service.get('at') if next_service else None,
-            'boundary': '持续服务仅进入提醒中心；关闭网页后继续，关闭本机服务即停止。',
-        }
-        receipts = [row for row in (data.get('routine_authorization_receipts') or [])
-                    if isinstance(row, dict)]
-        receipts.append(receipt)
-        data['market_routine'] = config
-        data['routine_authorization_receipts'] = receipts[-PROFILE_LIST_LIMITS['routine_authorization_receipts']:]
-        saved = _write_profile_unlocked(current)
+        replay = replay_from(current)
+        if replay:
+            saved, receipt, public_plan = replay
+        else:
+            if int(current.get('revision') or 0) != expected:
+                raise ValueError('用户档案已变化，请重新试一次再确认')
+            data = current.setdefault('data', {})
+            plans = [row for row in (data.get('chat_action_plans') or [])
+                     if isinstance(row, dict)]
+            parent_index = next((index for index, row in enumerate(plans)
+                                 if row.get('id') == parent_plan_id), -1)
+            parent = plans[parent_index] if parent_index >= 0 else None
+            if parent_plan_id:
+                if (not parent or (parent.get('action') or {}).get('type') != 'service_configure'):
+                    raise ValueError('原服务行动单不存在，请重新提出安排')
+                if parent.get('status') != 'trial_required':
+                    raise ValueError('原服务行动单当前不需要这次试运行')
+                expires = _chat_iso(parent.get('expiresAt'))
+                if not expires or now > expires:
+                    raise ValueError('原服务行动单已过期，请重新提出安排')
+                if (parent.get('action') or {}).get('trialKind') != kind:
+                    raise ValueError('试运行类型与原服务行动单不一致')
+                if _service_plan_scope_fingerprint(data) != parent.get('scopeFingerprint'):
+                    raise ValueError('主动服务设置已变化，请重新核对原安排')
+            config = normalize_routine_config(data.get('market_routine'))
+            if config.get('tasks', {}).get(kind) is True:
+                raise ValueError('%s已经持续开启' % ROUTINE_LABELS[kind])
+            config['tasks'][kind] = True
+            config['enabled'] = True
+            config['delivery'] = 'center_only'
+            config['enabled_at'] = config.get('enabled_at') or now.isoformat(timespec='seconds')
+            created = int(now.timestamp() * 1000)
+            receipt = {
+                'id': 'routine-authorization:' + secrets.token_urlsafe(14),
+                'action': 'enabled_after_trial', 'status': 'active',
+                'routineKind': kind, 'routineLabel': ROUTINE_LABELS[kind],
+                'delivery': 'center_only', 'trialId': trial_id,
+                'trialOutputFingerprint': str(trial.get('outputFingerprint') or '')[:80],
+                'createdAt': created, 'clientRequestId': client_request_id,
+                'parentPlanId': parent_plan_id,
+                'boundary': '持续服务仅进入提醒中心；关闭网页后继续，关闭本机服务即停止。',
+            }
+            authorization_receipts = [row for row in
+                                      (data.get('routine_authorization_receipts') or [])
+                                      if isinstance(row, dict)]
+            authorization_receipts.append(receipt)
+            data['market_routine'] = config
+            data['routine_authorization_receipts'] = authorization_receipts[
+                -PROFILE_LIST_LIMITS['routine_authorization_receipts']:]
+
+            if parent:
+                updated = parse_service_intent((parent.get('action') or {}).get('text'), data)
+                changes = updated.get('changes') or []
+                remaining_trials = [row for row in changes
+                                    if str(row.get('field') or '').startswith('marketRoutine.tasks.')
+                                    and row.get('from') is False and row.get('to') is True]
+                clean_action = parent.setdefault('action', {})
+                clean_action.update({
+                    'text': updated.get('input'), 'understood': updated.get('understood') or [],
+                    'unresolved': updated.get('unresolved') or [], 'changes': changes,
+                })
+                clean_action.pop('trialKind', None)
+                authorized = list(dict.fromkeys((parent.get('authorizedKinds') or []) + [kind]))
+                parent['authorizedKinds'] = authorized
+                parent['servicePatch'] = updated.get('patch') or {}
+                parent['scopeFingerprint'] = _service_plan_scope_fingerprint(data)
+                parent['expiresAt'] = (now + timedelta(seconds=CHAT_ACTION_PLAN_TTL_SECONDS)).isoformat(timespec='seconds')
+                parent['profileRevision'] = int(current.get('revision') or 0) + 1
+                parent['failure'] = None
+                contract = parent.setdefault('contract', {})
+                contract['trialRequired'] = bool(remaining_trials)
+                contract['requiresExplicitConfirmation'] = bool(changes and not remaining_trials)
+                if remaining_trials:
+                    clean_action['trialKind'] = str(remaining_trials[0]['field']).split('.')[-1]
+                    parent['status'] = 'trial_required'
+                    parent['requiresConfirmation'] = False
+                    parent['reversible'] = False
+                    parent['detail'] = ('已完成 %d 项真实试运行授权；还需继续试运行“%s”。整句仍由同一行动单管理。'
+                                        % (len(authorized), ROUTINE_LABELS[clean_action['trialKind']]))
+                elif changes:
+                    parent['status'] = 'pending'
+                    parent['requiresConfirmation'] = True
+                    parent['reversible'] = True
+                    parent['detail'] = ('已完成 %d 项真实试运行授权；确认后应用其余 %d 项设置。整句可在回执期限内一起撤销。'
+                                        % (len(authorized), len(changes)))
+                else:
+                    parent['status'] = 'executed'
+                    parent['requiresConfirmation'] = False
+                    parent['reversible'] = True
+                    parent['executedAt'] = now.isoformat(timespec='seconds')
+                    parent['undoUntil'] = (now + timedelta(seconds=CHAT_ACTION_UNDO_TTL_SECONDS)).isoformat(timespec='seconds')
+                    parent['afterFingerprint'] = _service_plan_scope_fingerprint(data)
+                    summary = '主动服务整句安排已完成；首次授权仅进入提醒中心'
+                    chat_receipt = {
+                        'id': 'car_' + secrets.token_urlsafe(14), 'planId': parent_plan_id,
+                        'kind': 'execute', 'status': 'executed', 'at': parent['executedAt'],
+                        'summary': summary, 'reversible': True,
+                        'undoUntil': parent['undoUntil'], 'scope': _service_plan_scope(data),
+                    }
+                    parent['receiptId'] = chat_receipt['id']
+                    chat_receipts = [row for row in (data.get('chat_action_receipts') or [])
+                                     if isinstance(row, dict)]
+                    chat_receipts.append(chat_receipt)
+                    data['chat_action_receipts'] = chat_receipts[-PROFILE_LIST_LIMITS['chat_action_receipts']:]
+                    parent['detail'] = '整句安排已完成；可在回执期限内撤销本轮涉及的全部设置。'
+                    action_receipt = _chat_receipt_public(chat_receipt)
+                plans[parent_index] = parent
+                data['chat_action_plans'] = plans[-PROFILE_LIST_LIMITS['chat_action_plans']:]
+                public_plan = _chat_plan_public(parent)
+            saved = _write_profile_unlocked(current)
     _routine_wake.set()
-    return {
-        'profileRevision': int(saved.get('revision') or 0),
-        'routine': market_routine_status(),
-        'authorizationReceipt': receipt,
-    }
+    return {'profileRevision': int(saved.get('revision') or 0),
+            'routine': market_routine_status(), 'authorizationReceipt': receipt,
+            'plan': public_plan, 'actionReceipt': action_receipt, 'replayed': False}
 
 
-def commit_routine_attention(item):
+def commit_routine_attention(item, authorization_claim=None, current=None, return_state=False):
     """Publish at most one item per service kind and calendar date."""
     if not isinstance(item, dict) or not item.get('id'):
         raise ValueError('routine attention item is required')
     item_id = str(item['id'])[:160]
+    now = (current or now_bj()).astimezone(BJC)
     with _profile_lock:
         current = _read_profile_unlocked()
+        if authorization_claim and (
+                item_id != authorization_claim.get('receiptId')
+                or str(item.get('routineKind') or '') != authorization_claim.get('kind')
+                or str(item.get('serviceDate') or '') != authorization_claim.get('serviceDate')):
+            result = {'state': 'discarded_invalid_authorization_claim', 'published': 0}
+            return result if return_state else False
+        if authorization_claim and not _routine_claim_is_current(
+                current.get('data') or {}, authorization_claim, now):
+            result = {'state': 'discarded_after_authorization_change', 'published': 0}
+            return result if return_state else False
+        skips = [row for row in (current['data'].get('routine_skips') or [])
+                 if isinstance(row, dict)]
+        if authorization_claim and any(
+                row.get('id') == authorization_claim.get('receiptId') for row in skips):
+            result = {'state': 'discarded_after_user_skip', 'published': 0}
+            return result if return_state else False
         receipts = [row for row in (current['data'].get('routine_receipts') or [])
                     if isinstance(row, dict)]
         if any(row.get('id') == item_id for row in receipts):
-            return False
+            result = {'state': 'completed_window', 'published': 0}
+            return result if return_state else False
         inbox = [row for row in (current['data'].get('attention_inbox') or [])
                  if isinstance(row, dict) and row.get('id') != item_id]
         clean = json.loads(json.dumps(item, ensure_ascii=False))
@@ -4413,7 +6228,8 @@ def commit_routine_attention(item):
         current['data']['attention_inbox'] = inbox[-PROFILE_LIST_LIMITS['attention_inbox']:]
         current['data']['routine_receipts'] = receipts[-PROFILE_LIST_LIMITS['routine_receipts']:]
         _write_profile_unlocked(current)
-        return True
+        result = {'state': 'published', 'published': 1}
+        return result if return_state else True
 
 
 def process_market_routine_once(current=None, emotion_loader=None):
@@ -4429,9 +6245,12 @@ def process_market_routine_once(current=None, emotion_loader=None):
     receipt_id = 'routine:%s:%s' % (kind, now.strftime('%Y-%m-%d'))
     if receipt_id in _routine_receipt_ids():
         return {'state': 'completed_window', 'published': 0, 'kind': kind}
+    claim = _routine_authorization_claim(cfg, kind, now)
     item = build_routine_attention(kind, now, emotion_loader)
-    published = 1 if commit_routine_attention(item) else 0
-    return {'state': 'published' if published else 'completed_window',
+    outcome = commit_routine_attention(
+        item, authorization_claim=claim, current=now, return_state=True)
+    published = int(outcome.get('published') or 0)
+    return {'state': outcome.get('state') or 'completed_window',
             'published': published, 'kind': kind, 'item': item if published else None}
 
 
@@ -4448,6 +6267,20 @@ def market_routine_status(current=None):
                if isinstance(row, dict) and row.get('serviceDate') == today]
     authorization_receipts = [row for row in (profile.get('routine_authorization_receipts') or [])
                               if isinstance(row, dict)]
+    latest_service_action = None
+    service_plan_ids = [row.get('id') for row in reversed(profile.get('chat_action_plans') or [])
+                        if isinstance(row, dict) and row.get('id')
+                        and (row.get('action') or {}).get('type') == 'service_configure'][:50]
+    if service_plan_ids:
+        projected = chat_action_status(service_plan_ids, now).get('plans') or []
+        latest_service_action = next((row for row in projected
+                                      if row.get('status') in {'pending', 'trial_required'}), None)
+        if latest_service_action is None:
+            latest_service_action = next((row for row in projected
+                                          if row.get('status') == 'executed'
+                                          and row.get('reversible')
+                                          and _chat_iso(row.get('undoUntil'))
+                                          and now <= _chat_iso(row.get('undoUntil'))), None)
     next_service = next_routine_service(now, cfg, profile)
     with _routine_lock:
         runtime = dict(_routine_runtime)
@@ -4479,6 +6312,7 @@ def market_routine_status(current=None):
                               else '按提醒偏好投递'),
             'latestReceipt': authorization_receipts[-1] if authorization_receipts else None,
         },
+        'latestServiceAction': latest_service_action,
         'effectiveness': routine_effectiveness_status(profile),
         'calendar': calendar,
         'service_continues_when_page_closed': True,
@@ -4594,6 +6428,23 @@ def load_event_service_config():
     return normalize_event_service_config(profile.get('event_service'))
 
 
+def _event_service_authorization_claim(profile_data):
+    data = profile_data if isinstance(profile_data, dict) else {}
+    cfg = normalize_event_service_config(data.get('event_service'))
+    watch_fingerprint = (_chat_watch_fingerprint(data.get('watchlist'))
+                         if cfg['watchlist_link'] else None)
+    return {
+        'scopeFingerprint': _chat_hash({
+            'enabled': cfg['enabled'],
+            'scopes': cfg['scopes'],
+            'watchlistLink': cfg['watchlist_link'],
+            'watchlistFingerprint': watch_fingerprint,
+            'delivery': cfg['delivery'],
+            'enabledAt': cfg.get('enabled_at'),
+        }),
+    }
+
+
 def save_event_service_config(value):
     cfg = normalize_event_service_config(value)
     previous = load_event_service_config()
@@ -4707,10 +6558,11 @@ def collect_event_impact(current=None, profile_data=None, macro_loader=None, new
     return dict(base, state=state, impact=impact, sources=sources, errors=errors[:6])
 
 
-def commit_event_attention(snapshot, limit=3):
+def commit_event_attention(snapshot, limit=3, authorization_claim=None, return_state=False):
     """Atomically publish new, relevant event paths and remember delivery receipts."""
     if not isinstance(snapshot, dict) or not snapshot.get('enabled'):
-        return 0
+        result = {'state': 'disabled', 'published': 0}
+        return result if return_state else 0
     impact = snapshot.get('impact') or {}
     candidates = []
     for row in impact.get('items') or []:
@@ -4724,13 +6576,24 @@ def commit_event_attention(snapshot, limit=3):
     timestamp = int(time.time() * 1000)
     with _profile_lock:
         current = _read_profile_unlocked()
+        current_data = current.get('data') or {}
+        current_cfg = normalize_event_service_config(current_data.get('event_service'))
+        if not current_cfg['enabled']:
+            result = {'state': ('discarded_after_authorization_change'
+                                if authorization_claim else 'disabled'), 'published': 0}
+            return result if return_state else 0
+        if authorization_claim and (
+                _event_service_authorization_claim(current_data).get('scopeFingerprint')
+                != authorization_claim.get('scopeFingerprint')):
+            result = {'state': 'discarded_after_authorization_change', 'published': 0}
+            return result if return_state else 0
         relevance_controls = _event_relevance_controls(current['data'], now_ms=timestamp)
         receipts = [row for row in (current['data'].get('event_receipts') or [])
                     if isinstance(row, dict)]
         receipt_ids = {str(row.get('id') or '') for row in receipts}
         inbox = [row for row in (current['data'].get('attention_inbox') or [])
                  if isinstance(row, dict)]
-        cfg = normalize_event_service_config(current['data'].get('event_service'))
+        cfg = current_cfg
         for row in candidates:
             if published >= max(1, min(int(limit or 3), 5)):
                 break
@@ -4832,15 +6695,23 @@ def commit_event_attention(snapshot, limit=3):
             current['data']['attention_inbox'] = inbox[-PROFILE_LIST_LIMITS['attention_inbox']:]
             current['data']['event_receipts'] = receipts[-PROFILE_LIST_LIMITS['event_receipts']:]
             _write_profile_unlocked(current)
-    return published
+    result = {'state': 'published' if published else 'no_new_items', 'published': published}
+    return result if return_state else published
 
 
 def process_event_service_once(current=None, collector=None):
-    snapshot = (collector or collect_event_impact)(current)
+    profile = load_profile().get('data') or {}
+    claim = _event_service_authorization_claim(profile)
+    snapshot = (collector(current) if collector else
+                collect_event_impact(current, profile_data=profile))
     if not snapshot.get('enabled'):
         return {'state': 'disabled', 'published': 0, 'snapshot': snapshot}
-    published = commit_event_attention(snapshot)
-    return {'state': snapshot.get('state') or 'unavailable', 'published': published,
+    outcome = commit_event_attention(
+        snapshot, authorization_claim=claim, return_state=True)
+    state = outcome.get('state')
+    if state != 'discarded_after_authorization_change':
+        state = snapshot.get('state') or 'unavailable'
+    return {'state': state, 'published': int(outcome.get('published') or 0),
             'snapshot': snapshot}
 
 
@@ -4876,6 +6747,7 @@ def _readable_research_text(value):
 def _repair_hypothesis_display(item):
     """Repair only the response view of legacy mojibake; persisted records stay unchanged."""
     row = dict(item)
+    repaired_fields = []
     baseline = dict(row.get('baseline')) if isinstance(row.get('baseline'), dict) else {}
     watches = []
     for watch in baseline.get('watchlist') or []:
@@ -4883,8 +6755,10 @@ def _repair_hypothesis_display(item):
         code = str(current_watch.get('code') or '')[:20]
         if not _readable_research_text(current_watch.get('name')):
             current_watch['name'] = code
+            repaired_fields.append('baseline.watchlist.name')
         if not _readable_research_text(current_watch.get('basis')):
             current_watch['basis'] = '创建时关联路径'
+            repaired_fields.append('baseline.watchlist.basis')
         watches.append(current_watch)
     baseline['watchlist'] = watches
     sectors = [str(value)[:80] for value in (baseline.get('sectors') or [])
@@ -4895,6 +6769,7 @@ def _repair_hypothesis_display(item):
         current_source = dict(source) if isinstance(source, dict) else {}
         if not _readable_research_text(current_source.get('name')):
             current_source['name'] = '历史来源（名称编码不可读）'
+            repaired_fields.append('baseline.sources.name')
         source_rows.append(current_source)
     baseline['sources'] = source_rows
     watch_codes = [str(value.get('code') or '') for value in watches if value.get('code')]
@@ -4902,14 +6777,18 @@ def _repair_hypothesis_display(item):
     title = (str(baseline.get('title') or '')[:300]
              if _readable_research_text(baseline.get('title')) else title_fallback)
     baseline['title'] = title
+    if not _readable_research_text(item.get('baseline', {}).get('title') if isinstance(item.get('baseline'), dict) else ''):
+        repaired_fields.append('baseline.title')
     quality = dict(baseline.get('quality')) if isinstance(baseline.get('quality'), dict) else {}
     if not _readable_research_text(quality.get('meaning')):
         quality['meaning'] = '历史质量说明编码不可读；请按来源与字段重新核对'
+        repaired_fields.append('baseline.quality.meaning')
     baseline['quality'] = quality
     row['baseline'] = baseline
     horizon = int(row.get('horizonTradingDays') or 5)
     if not _readable_research_text(row.get('statement')):
         row['statement'] = '观察“%s”在预设 %d 个工作日内是否持续获得独立证据，并核对行业、自选和大盘对照反馈。' % (title, horizon)
+        repaired_fields.append('statement')
     fallback_checks = [
         '事件是否被独立来源确认，且未被撤回或修正',
         '敏感行业是否出现相对大盘可区分的结构反馈',
@@ -4936,6 +6815,11 @@ def _repair_hypothesis_display(item):
         value if _readable_research_text(value) else fallback_falsifiers[min(index, 2)]
         for index, value in enumerate(falsifiers[:12])
     ] or fallback_falsifiers
+    if repaired_fields:
+        row['displayQuality'] = {
+            'state': 'legacy_unreadable', 'fields': sorted(set(repaired_fields)),
+            'rawRecordPreserved': True, 'inferredMeaning': False,
+        }
     return row
 
 
@@ -5086,6 +6970,443 @@ def ai_service_management_status(current=None):
                                    int(profile.get('revision') or 0))
 
 
+def _service_inventory_health(active, state, error=None, degraded=False):
+    """Normalize cached service state without probing a source."""
+    clean_state = str(state or 'unknown')[:48]
+    clean_error = str(error or '').strip()[:180]
+    if not active:
+        return {'state': 'off', 'label': '未开启', 'reason': None}
+    if clean_error or clean_state in {'error', 'unavailable', 'invalid', 'reauthorization_required'}:
+        return {'state': 'blocked', 'label': '需要处理',
+                'reason': clean_error or '服务状态异常，需要打开详情核对'}
+    if degraded or clean_state in {'degraded', 'stopped', 'source_paused'}:
+        return {'state': 'degraded', 'label': '部分降级',
+                'reason': clean_error or '部分来源或运行能力暂不可用'}
+    if clean_state in {'paused', 'global_paused'}:
+        return {'state': 'paused', 'label': '已暂停', 'reason': None}
+    return {'state': 'ok', 'label': '正常', 'reason': None}
+
+
+def service_inventory_status(current=None, profile=None):
+    """One authoritative, read-only snapshot of everything DeepPulse does proactively.
+
+    This function intentionally consumes only the persisted profile and existing
+    runtime caches. It does not probe providers, fetch market data, invoke AI or
+    mutate service state.
+    """
+    now = (current if isinstance(current, datetime) else now_bj()).astimezone(BJC)
+    document = profile if isinstance(profile, dict) else load_profile()
+    data = document.get('data') if isinstance(document.get('data'), dict) else {}
+
+    with _routine_lock:
+        routine_runtime = dict(_routine_runtime)
+    with _event_service_lock:
+        event_runtime = dict(_event_service_runtime)
+    with _monitor_lock:
+        monitor_runtime = dict(_monitor_runtime)
+
+    groups = []
+    routine = normalize_routine_config(data.get('market_routine'))
+    routine_paused = _routine_is_paused(routine, now)
+    routine_state = ('paused' if routine_paused else
+                     str(routine_runtime.get('state') or ('waiting' if routine['enabled'] else 'disabled')))
+    routine_health = _service_inventory_health(
+        routine['enabled'], routine_state, routine_runtime.get('last_error'))
+    routine_items = []
+    for kind, label in ROUTINE_LABELS.items():
+        enabled = routine['tasks'].get(kind) is True
+        item_state = ('off' if not enabled else 'paused' if routine_paused else
+                      'error' if routine_health['state'] == 'blocked' else 'waiting')
+        routine_items.append({
+            'objectRef': 'routine:' + kind, 'label': label,
+            'authorization': 'authorized' if enabled else 'off',
+            'runtime': item_state,
+            'runtimeLabel': ('未开启' if not enabled else '已暂停' if routine_paused else
+                             '需要处理' if item_state == 'error' else '等待时段'),
+            'nextAction': ('保持关闭' if not enabled else '暂停结束后等待下一交易时段'
+                           if routine_paused else '到达下一交易时段后生成提醒'),
+            'delivery': routine.get('delivery') or 'digest',
+            'allowedActions': ['view', 'pause', 'resume', 'skip_next'] if enabled else ['view', 'trial'],
+        })
+    groups.append({
+        'id': 'routine', 'label': '主动日程', 'objectRef': 'routine:all',
+        'status': routine_health['state'], 'statusLabel': routine_health['label'],
+        'activeCount': sum(item['authorization'] == 'authorized'
+                           and item['runtime'] not in {'paused', 'off', 'error'}
+                           for item in routine_items),
+        'authorizedCount': sum(item['authorization'] == 'authorized' for item in routine_items),
+        'configuredCount': sum(item['authorization'] == 'authorized' for item in routine_items),
+        'attentionCount': int(routine_health['state'] in {'blocked', 'degraded'}),
+        'summary': ('、'.join(item['label'] for item in routine_items
+                              if item['authorization'] == 'authorized') or '尚未开启盘前、盘中或收盘日程'),
+        'nextAt': routine_runtime.get('next_service_at'),
+        'lastCheckedAt': routine_runtime.get('last_check_at'),
+        'lastSuccessAt': routine_runtime.get('last_success_at'),
+        'health': routine_health, 'items': routine_items,
+        'manage': {'type': 'view', 'view': 'services'},
+    })
+
+    event = normalize_event_service_config(data.get('event_service'))
+    event_state = str(event_runtime.get('state') or ('starting' if event['enabled'] else 'disabled'))
+    event_health = _service_inventory_health(
+        event['enabled'], event_state, event_runtime.get('last_error'))
+    if (event['enabled'] and event_health['state'] == 'ok' and event_runtime.get('last_evidence_error')):
+        event_health = {'state': 'degraded', 'label': '部分降级',
+                        'reason': str(event_runtime.get('last_evidence_error'))[:180]}
+    scope_labels = []
+    if event['scopes'].get('macro'):
+        scope_labels.append('宏观事件')
+    if event['scopes'].get('market_news'):
+        scope_labels.append('市场快讯')
+    if event.get('watchlist_link'):
+        scope_labels.append('关联自选')
+    groups.append({
+        'id': 'event', 'label': '事件雷达', 'objectRef': 'event_service:main',
+        'status': event_health['state'], 'statusLabel': event_health['label'],
+        'activeCount': 1 if event['enabled'] and event_health['state'] != 'blocked' else 0,
+        'authorizedCount': 1 if event['enabled'] else 0,
+        'configuredCount': 1 if event['enabled'] else 0,
+        'attentionCount': int(event_health['state'] in {'blocked', 'degraded'}),
+        'summary': ('、'.join(scope_labels) if event['enabled'] else '未授权访问事件来源'),
+        'nextAt': event_runtime.get('next_check_at'),
+        'lastCheckedAt': event_runtime.get('last_check_at'),
+        'lastSuccessAt': event_runtime.get('last_success_at'),
+        'health': event_health,
+        'delivery': event.get('delivery') or 'digest',
+        'items': [], 'allowedActions': ['view', 'stop'] if event['enabled'] else ['view', 'authorize'],
+        'manage': {'type': 'view', 'view': 'services'},
+    })
+
+    workflow_map = {}
+    for row in data.get('research_workflows') or []:
+        if isinstance(row, dict) and row.get('id'):
+            workflow_map[str(row['id'])] = row
+    workflows = list(workflow_map.values())
+    watch_items = []
+    for workflow in workflows:
+        watch = workflow.get('watch') if isinstance(workflow.get('watch'), dict) else {}
+        if not watch:
+            continue
+        watch_state = (research_watch_state(workflow, now)
+                       if research_watch_state else str(watch.get('status') or 'unavailable'))
+        active = watch_state == 'active'
+        paused_sources = list(watch.get('pausedSources') or [])
+        source_failures = watch.get('sourceFailures') if isinstance(watch.get('sourceFailures'), dict) else {}
+        active_failures = {str(key): int(value or 0) for key, value in source_failures.items()
+                           if str(value or '').isdigit() and int(value or 0) > 0}
+        if watch_state in {'reauthorization_required', 'invalid'}:
+            health = {'state': 'blocked', 'label': '需要处理',
+                      'reason': '研究范围或方法已变化，需要重新确认值守授权'}
+        elif watch_state == 'paused':
+            health = {'state': 'paused', 'label': '已暂停', 'reason': None}
+        elif watch_state not in {'active', 'source_paused'}:
+            # Old source failures remain in the research record, but cannot
+            # interrupt the user after this watch no longer runs.
+            health = {'state': 'off', 'label': {
+                'expired': '已到期', 'workflow_inactive': '已结束',
+                'stopped': '已停止', 'off': '未开启',
+            }.get(watch_state, '未运行'), 'reason': None}
+        elif paused_sources or active_failures or watch_state == 'source_paused':
+            affected = sorted(set(paused_sources) | set(active_failures))
+            affected_labels = [WORKFLOW_SOURCE_DEFINITIONS.get(key, {}).get('label', key)
+                               for key in affected[:4]]
+            health = {'state': 'degraded', 'label': '部分降级',
+                      'reason': ('部分来源暂不可用：' + '、'.join(affected_labels)) if affected
+                      else '部分研究来源暂不可用'}
+        else:
+            health = _service_inventory_health(
+                active or watch_state == 'paused', watch_state)
+        target = workflow.get('target') if isinstance(workflow.get('target'), dict) else {}
+        watch_items.append({
+            'objectRef': 'research_watch:' + str(workflow['id']),
+            'label': str(target.get('name') or target.get('code') or workflow.get('title') or '研究流程')[:80],
+            'question': str(workflow.get('question') or workflow.get('title') or '')[:180],
+            'authorization': ('authorized' if active else 'paused' if watch_state in {'paused', 'source_paused'}
+                              else 'expired' if watch_state == 'expired' else 'off'),
+            'runtime': watch_state, 'runtimeLabel': health['label'],
+            'nextAt': watch.get('nextCheckAt'), 'lastCheckedAt': watch.get('lastCheckedAt'),
+            'lastSuccessAt': watch.get('lastCheckedAt') if not source_failures else None,
+            'health': health, 'delivery': watch.get('delivery') or 'center_only',
+            'nextAction': ('等待下一次既定来源核对' if active else '保持暂停' if watch_state == 'paused'
+                           else '重新核对值守授权' if watch_state == 'reauthorization_required'
+                           else '核对受影响来源后重新确认值守' if watch_state == 'source_paused'
+                           else '不再后台读取'),
+            'allowedActions': (['view', 'pause', 'check_now'] if active else
+                               ['view', 'resume'] if watch_state == 'paused' else ['view']),
+            'target': {'workflowId': str(workflow['id'])},
+        })
+    active_watches = sum(item['authorization'] == 'authorized'
+                         and item['health']['state'] != 'blocked' for item in watch_items)
+    authorized_watches = sum(item['authorization'] in {'authorized', 'paused'} for item in watch_items)
+    watch_attention = sum(item['health']['state'] in {'blocked', 'degraded'} for item in watch_items)
+    paused_watches = sum(item['authorization'] == 'paused' for item in watch_items)
+    watch_issues = [item for item in watch_items
+                    if item['health']['state'] in {'blocked', 'degraded'}]
+    watch_issues.sort(key=lambda item: item['health']['state'] != 'blocked')
+    watch_reason = ('；'.join(item['label'] + '：' + str(item['health']['reason'] or '需要核对状态')
+                              for item in watch_issues[:2]))[:180] or None
+    groups.append({
+        'id': 'research_watch', 'label': '研究值守', 'objectRef': 'research_watch:all',
+        'status': ('blocked' if any(item['health']['state'] == 'blocked' for item in watch_items)
+                   else 'degraded' if watch_attention else 'ok' if active_watches
+                   else 'paused' if paused_watches else 'off'),
+        'statusLabel': ('需要处理' if any(item['health']['state'] == 'blocked' for item in watch_items)
+                        else '部分降级' if watch_attention else '正常' if active_watches
+                        else '已暂停' if paused_watches else '未开启'),
+        'activeCount': active_watches, 'attentionCount': watch_attention,
+        'authorizedCount': authorized_watches, 'configuredCount': len(watch_items),
+        'summary': ('%d 项正在按原研究来源值守' % active_watches if active_watches
+                    else '%d 项已暂停，可随时恢复' % paused_watches if paused_watches
+                    else '没有正在运行的研究值守'),
+        'nextAt': min((item['nextAt'] for item in watch_items
+                       if item.get('nextAt') and item['authorization'] == 'authorized'), default=None),
+        'health': {'state': 'blocked' if any(item['health']['state'] == 'blocked' for item in watch_items)
+                   else 'degraded' if watch_attention else 'ok' if active_watches
+                   else 'paused' if paused_watches else 'off',
+                   'label': '需要处理' if any(item['health']['state'] == 'blocked' for item in watch_items)
+                   else '部分降级' if watch_attention else '正常' if active_watches
+                   else '已暂停' if paused_watches else '未开启',
+                   'reason': watch_reason},
+        'items': watch_items[:20], 'totalItems': len(watch_items),
+        'manage': {'type': 'page', 'page': 'strategy'},
+    })
+
+    monitor = normalize_monitor_config(data.get('background_monitor'))
+    alert_map = {}
+    for row in data.get('alerts') or []:
+        if isinstance(row, dict) and row.get('id'):
+            alert_map[str(row['id'])] = row
+    alerts = list(alert_map.values())
+    pending_alerts = [row for row in alerts if not row.get('triggered')]
+    observations = observation_rules_status(data, now)
+    observation_map = {}
+    for row in observations.get('rules') or []:
+        if (isinstance(row, dict) and row.get('id')
+                and row.get('status') not in {'retired', 'deleted'}):
+            observation_map[str(row['id'])] = row
+    observation_items = list(observation_map.values())
+    active_observations = [row for row in observation_items if row.get('status') == 'active']
+    condition_active = bool((pending_alerts and monitor['enabled']) or active_observations)
+    monitor_state = str(monitor_runtime.get('state') or ('starting' if monitor['enabled'] else 'disabled'))
+    condition_error = monitor_runtime.get('last_error')
+    price_health = _service_inventory_health(
+        bool(pending_alerts) and monitor['enabled'], monitor_state, condition_error)
+    if pending_alerts and not monitor['enabled']:
+        price_health = {'state': 'blocked', 'label': '未监控',
+                        'reason': '价格条件已保存，但后台监控尚未开启'}
+    condition_items = [{
+        'objectRef': 'price_alert:' + str(row['id']),
+        'label': str(row.get('name') or row.get('code') or '价格条件')[:80],
+        'condition': ('上破' if row.get('dir') == 'up' else '下破') + ' ' + str(row.get('price') or '--'),
+        'authorization': 'authorized' if monitor['enabled'] else 'saved_not_monitored',
+        'runtime': monitor_state if monitor['enabled'] else 'not_monitored',
+        'runtimeLabel': '休市等待' if monitor_state == 'paused_market_closed' else
+                        '等待条件' if monitor['enabled'] else '已保存，未监控',
+        'nextAt': monitor_runtime.get('next_check_at'),
+        'lastCheckedAt': monitor_runtime.get('last_check_at'),
+        'health': price_health,
+        'nextAction': ('开市后继续检查' if monitor_state == 'paused_market_closed'
+                       else '等待价格条件成立' if monitor['enabled'] else '等待你开启后台监控'),
+        'allowedActions': ['view', 'delete'],
+    } for row in pending_alerts]
+    for row in observation_items:
+        runtime = row.get('runtime') if isinstance(row.get('runtime'), dict) else {}
+        rule_status = str(row.get('status') or 'invalid')
+        observation_state = str(runtime.get('state') or rule_status or 'waiting')
+        if rule_status == 'paused':
+            observation_health = {'state': 'paused', 'label': '已暂停', 'reason': None}
+        elif rule_status == 'expired':
+            observation_health = {'state': 'off', 'label': '已到期', 'reason': None}
+        elif rule_status != 'active':
+            observation_health = {'state': 'blocked', 'label': '需要处理',
+                                  'reason': '观察规则状态无效，需要打开详情核对'}
+        else:
+            observation_health = _service_inventory_health(
+                True, observation_state, runtime.get('lastError'),
+                observation_state in {'degraded', 'source_paused'})
+        condition_items.append({
+            'objectRef': 'observation_rule:' + str(row.get('id')),
+            'label': str((row.get('target') or {}).get('name') or (row.get('target') or {}).get('code')
+                         or row.get('title') or '观察规则')[:80],
+            'condition': str(row.get('summary') or '组合事实条件')[:160],
+            'authorization': ('authorized' if rule_status == 'active' else 'paused'
+                              if rule_status == 'paused' else 'expired'
+                              if rule_status == 'expired' else 'invalid'),
+            'runtime': observation_state,
+            'runtimeLabel': observation_health['label'] if observation_health['state'] != 'ok' else '等待条件',
+            'nextAt': runtime.get('nextCheckAt') or monitor_runtime.get('next_check_at'),
+            'lastCheckedAt': runtime.get('lastEvaluatedAt'),
+            'health': observation_health, 'nextAction': '按既定白名单条件检查',
+            'allowedActions': ['view', 'pause', 'check_now'],
+        })
+    condition_attention = sum(
+        item['health']['state'] in {'blocked', 'degraded'} for item in condition_items)
+    condition_running = sum(
+        item['authorization'] == 'authorized' and item['health']['state'] in {'ok', 'degraded'}
+        for item in condition_items)
+    condition_states = {item['health']['state'] for item in condition_items}
+    condition_health = (
+        {'state': 'blocked', 'label': '需要处理',
+         'reason': price_health.get('reason') or '部分条件提醒需要处理'}
+        if 'blocked' in condition_states else
+        {'state': 'degraded', 'label': '部分降级', 'reason': '部分条件提醒暂不可用'}
+        if 'degraded' in condition_states else
+        {'state': 'ok', 'label': '正常', 'reason': None}
+        if condition_active else
+        {'state': 'paused', 'label': '已暂停', 'reason': None}
+        if 'paused' in condition_states else
+        {'state': 'off', 'label': '未开启', 'reason': None})
+    if pending_alerts and not monitor['enabled'] and not active_observations:
+        condition_health = price_health
+    if monitor['enabled'] and not pending_alerts and not observation_items:
+        condition_health = {'state': 'ok', 'label': '正常', 'reason': None}
+    groups.append({
+        'id': 'conditions', 'label': '条件提醒', 'objectRef': 'conditions:all',
+        'status': condition_health['state'], 'statusLabel': condition_health['label'],
+        'activeCount': condition_running,
+        'authorizedCount': (len(pending_alerts) if monitor['enabled'] else 0)
+                           + sum(row.get('status') in {'active', 'paused'} for row in observation_items),
+        'configuredCount': len(pending_alerts) + len(observation_items),
+        'attentionCount': condition_attention,
+        'summary': ('%d 条价格条件 · %d 条组合观察' % (len(pending_alerts), len(observation_items))
+                    if pending_alerts or observation_items else '监控已开启，暂无条件'
+                    if monitor['enabled'] else '没有等待中的条件提醒'),
+        'nextAt': monitor_runtime.get('next_check_at'),
+        'lastCheckedAt': monitor_runtime.get('last_check_at'),
+        'lastSuccessAt': monitor_runtime.get('last_success_at'),
+        'health': condition_health, 'items': condition_items[:20],
+        'totalItems': len(condition_items), 'manage': {'type': 'page', 'page': 'watch'},
+    })
+
+    delegation_map = {}
+    for row in data.get('ai_research_delegations') or []:
+        if isinstance(row, dict) and row.get('workflowId'):
+            delegation_map[str(row['workflowId'])] = row
+    delegations = list(delegation_map.values())
+    provider = (ai_research_provider_status(load_config()) if ai_research_provider_status
+                else {'ready': False, 'reason': 'AI 值班模块不可用'})
+    preferences = _ai_service_preferences(data)
+    workflow_by_id = {str(row.get('id')): row for row in workflows}
+    duty_items = []
+    for delegation in delegations:
+        workflow = workflow_by_id.get(str(delegation.get('workflowId'))) or {}
+        effective = (ai_research_delegation_state(delegation, workflow, now, provider)
+                     if ai_research_delegation_state else str(delegation.get('status') or 'unavailable'))
+        if effective in {'off', 'revoked'}:
+            continue
+        runtime_state = 'global_paused' if preferences.get('paused') and effective == 'active' else effective
+        if effective == 'active' and not provider.get('ready'):
+            health = {'state': 'blocked', 'label': 'AI 不可用',
+                      'reason': provider.get('reason') or '独立 AI 服务尚未就绪'}
+        elif effective == 'paused' or runtime_state == 'global_paused':
+            health = {'state': 'paused', 'label': '已暂停', 'reason': None}
+        elif effective == 'expired':
+            health = {'state': 'off', 'label': '授权已到期', 'reason': None}
+        elif effective in {'invalid', 'suspended_watch', 'suspended_reconfirm'}:
+            health = {'state': 'blocked', 'label': '需要重新确认',
+                      'reason': ('研究值守或方法已变化，需要重新确认 AI 值班范围'
+                                 if effective != 'invalid' else 'AI 值班授权记录无效')}
+        else:
+            health = _service_inventory_health(True, runtime_state)
+        duty_items.append({
+            'objectRef': 'ai_duty:' + str(delegation.get('workflowId')),
+            'label': str(workflow.get('title') or delegation.get('workflowTitle') or 'AI 值班')[:80],
+            'authorization': ('authorized' if effective == 'active' else 'paused'
+                              if effective == 'paused' or runtime_state == 'global_paused'
+                              else 'expired' if effective == 'expired' else 'reauthorization_required'),
+            'runtime': runtime_state,
+            'runtimeLabel': health['label'], 'health': health,
+            'nextAction': ('等待恢复新的 AI 调用' if preferences.get('paused') else
+                           '仅在既定触发条件出现后生成待核验草稿'),
+            'allowedActions': ['view', 'pause'],
+            'target': {'workflowId': str(delegation.get('workflowId'))},
+        })
+    active_duties = sum(item['runtime'] == 'active' and item['health']['state'] == 'ok'
+                        for item in duty_items)
+    authorized_duties = sum(item['authorization'] in {'authorized', 'paused'} for item in duty_items)
+    duty_attention = sum(item['health']['state'] in {'blocked', 'degraded'} for item in duty_items)
+    duty_blocked = any(item['health']['state'] == 'blocked' for item in duty_items)
+    duty_paused = any(item['health']['state'] == 'paused' for item in duty_items)
+    duty_group_health = {
+        'state': 'blocked' if duty_blocked else 'paused' if duty_paused else 'ok' if active_duties else 'off',
+        'label': '需要处理' if duty_blocked else '已暂停' if duty_paused else '正常' if active_duties else '未开启',
+        'reason': provider.get('reason') if duty_blocked and not provider.get('ready') else None,
+    }
+    groups.append({
+        'id': 'ai_duty', 'label': 'AI 值班', 'objectRef': 'ai_duty:all',
+        'status': duty_group_health['state'], 'statusLabel': duty_group_health['label'],
+        'activeCount': active_duties, 'attentionCount': duty_attention,
+        'authorizedCount': authorized_duties, 'configuredCount': len(duty_items),
+        'summary': ('%d 项已单独授权' % authorized_duties if authorized_duties
+                    else '%d 项需要重新确认或已到期' % len(duty_items)
+                    if duty_items else '没有已授权的 AI 值班'),
+        'health': duty_group_health,
+        'items': duty_items[:20], 'totalItems': len(duty_items),
+        'manage': {'type': 'view', 'view': 'services'},
+    })
+
+    for group in groups:
+        group['directMutationAllowed'] = False
+        for item in group.get('items') or []:
+            item['directMutationAllowed'] = bool(
+                str(item.get('objectRef') or '').startswith('research_watch:')
+                and ({'pause', 'resume'} & set(item.get('allowedActions') or [])))
+            item['stateFingerprint'] = _chat_hash({
+                key: item.get(key) for key in (
+                    'objectRef', 'authorization', 'runtime', 'nextAt', 'lastCheckedAt',
+                    'health', 'delivery', 'condition')
+            })
+        group['stateFingerprint'] = _chat_hash({
+            'id': group.get('id'), 'status': group.get('status'),
+            'activeCount': group.get('activeCount'), 'attentionCount': group.get('attentionCount'),
+            'items': [(item.get('objectRef'), item.get('stateFingerprint'))
+                      for item in group.get('items') or []],
+        })
+    active_count = sum(int(group.get('activeCount') or 0) for group in groups)
+    authorized_count = sum(int(group.get('authorizedCount') or 0) for group in groups)
+    configured_count = sum(int(group.get('configuredCount') or 0) for group in groups)
+    attention_item_count = sum(int(group.get('attentionCount') or 0) for group in groups)
+    attention_count = sum(int(group.get('attentionCount') or 0) > 0 for group in groups)
+    waiting_count = sum(1 for group in groups if group.get('status') in {'ok', 'paused'}
+                        and int(group.get('activeCount') or 0) > 0)
+    delivery = _delivery_preferences(data)
+    now_ms = int(now.timestamp() * 1000)
+    pending_attention = 0
+    for row in data.get('attention_inbox') or []:
+        if not isinstance(row, dict) or row.get('readAt'):
+            continue
+        try:
+            live = not row.get('expiresAt') or int(row.get('expiresAt') or 0) > now_ms
+        except (TypeError, ValueError):
+            live = False
+        pending_attention += int(live)
+    return {
+        'schema': 1, 'modelVersion': 'whale-service-inventory-v1',
+        'asOf': now.isoformat(timespec='seconds'),
+        'profileRevision': int(document.get('revision') or 0),
+        'summary': {
+            'activeCount': active_count, 'authorizedCount': authorized_count,
+            'configuredCount': configured_count, 'waitingGroups': waiting_count,
+            'attentionCount': attention_count, 'attentionItemCount': attention_item_count,
+            'text': ('本机有 %d 项正在运行，%d 项已授权，%d 组需要处理'
+                     % (active_count, authorized_count, attention_count)),
+        },
+        'groups': groups,
+        'delivery': {
+            'mode': delivery['mode'], 'desktop': delivery['desktop'],
+            'epaper': delivery['epaper'], 'quietEnabled': delivery['quietEnabled'],
+            'quietStart': delivery['quietStart'], 'quietEnd': delivery['quietEnd'],
+            'pendingAttention': pending_attention,
+        },
+        'contract': {
+            'readOnly': True, 'networkProbe': False, 'aiInvocation': False,
+            'profileMutation': False, 'automaticTrading': False,
+            'detailLimitPerGroup': 20,
+        },
+        'boundary': '只读汇总本机已保存授权与运行缓存；不连接交易账户、不执行交易，也不会因查询而开启服务或访问新来源。',
+    }
+
+
 def preview_ai_service_settings(body):
     if not preview_ai_service_preferences:
         raise ValueError('AI 主动服务管理模块不可用')
@@ -5224,6 +7545,28 @@ def preview_research_workflow(draft):
     if preview_workflow is None:
         raise ValueError('研究流程模型不可用')
     return preview_workflow(draft, research_workflow_environment(), now_bj())
+
+
+def preview_research_request(text):
+    """Build a read-only, editable workflow preview from a plain-language request."""
+    if preview_research_intent is None:
+        raise ValueError('研究意图预览模块不可用')
+    profile = load_profile()
+    data = profile.get('data') if isinstance(profile.get('data'), dict) else {}
+    # Seed the product's explicitly supported demo/focus security locally.  This
+    # avoids a network lookup during the zero-access preview path.
+    known = [{'code': '601138', 'name': '工业富联'}]
+    for row in data.get('watchlist') or []:
+        if isinstance(row, dict):
+            known.append({'code': row.get('code'), 'name': row.get('name')})
+    for collection in ('research_workflows', 'research_hypotheses'):
+        for row in data.get(collection) or []:
+            if not isinstance(row, dict):
+                continue
+            target = row.get('target') if isinstance(row.get('target'), dict) else {}
+            known.append({'code': target.get('code') or row.get('code'),
+                          'name': target.get('name') or row.get('name')})
+    return preview_research_intent(text, known, research_workflow_environment(), now_bj())
 
 
 _WORKFLOW_TIMING_QUESTION = re.compile(
@@ -5891,6 +8234,7 @@ def process_research_watches_once(now=None, collector=None, workflow_id='', forc
             return {'state': 'reauthorization_required', 'checked': 0, 'published': 0}
         previous = (live.get('runs') or [])[-1] if (live.get('runs') or []) else None
         updated, run = record_workflow_run(live, source_results, current_time)
+        run['trigger'] = 'watch'
         change = research_watch_material_change(previous, run) if previous else {
             'modelVersion': RESEARCH_WATCH_MODEL_VERSION, 'changed': False,
             'changes': [], 'fingerprint': '', 'automaticConclusion': False,
@@ -6273,17 +8617,28 @@ def mutate_research_workflow(action, payload=None):
         return {'job': jobs[index], 'workflows': research_workflows_status(saved)}
     if clean_action in {'watch_preview', 'watch_confirm'}:
         profile = load_profile()
+        context_ref = body.get('contextRef') if isinstance(body.get('contextRef'), dict) else None
+        if context_ref:
+            task_result = _research_result_context(context_ref, profile)
+            if task_result.get('workflowId') != workflow_id:
+                raise ValueError('研究结果与目标流程不一致')
         source = next((row for row in (profile.get('data') or {}).get('research_workflows') or []
                        if isinstance(row, dict) and str(row.get('id') or '') == workflow_id), None)
         if not source:
             raise ValueError('研究流程不存在')
         preview = preview_research_watch(source, body.get('options'), now_bj())
+        watch_fingerprint = _research_watch_scope_fingerprint(source)
         if clean_action == 'watch_preview':
-            return {'preview': preview, 'workflows': research_workflows_status(profile)}
+            return {'preview': {**preview, 'watchStateFingerprint': watch_fingerprint},
+                    'workflows': research_workflows_status(profile)}
         if str(body.get('previewId') or '') != preview.get('previewId'):
             raise ValueError('值守范围已经变化，请重新预览后确认')
         with _profile_lock:
             current = _read_profile_unlocked()
+            if context_ref:
+                live_task = _research_result_context(context_ref, current)
+                if live_task.get('workflowId') != workflow_id:
+                    raise ValueError('研究结果与目标流程不一致')
             rows = [dict(row) for row in (current['data'].get('research_workflows') or [])
                     if isinstance(row, dict) and row.get('id')]
             index = next((i for i, row in enumerate(rows)
@@ -6293,12 +8648,46 @@ def mutate_research_workflow(action, payload=None):
             live_preview = preview_research_watch(rows[index], body.get('options'), now_bj())
             if live_preview.get('previewId') != preview.get('previewId'):
                 raise ValueError('研究方法已经变化，请重新预览值守范围')
+            request_id = str(body.get('clientRequestId') or '').strip()[:100]
+            request_signature = _chat_hash({
+                'kind': 'watch_authorization', 'workflowId': workflow_id,
+                'previewId': live_preview.get('previewId'),
+                'contextRef': context_ref, 'confirmations': sorted(body.get('confirmations') or []),
+            })
+            receipts = [row for row in (current['data'].get('research_workflow_receipts') or [])
+                        if isinstance(row, dict)]
+            replay = next((row for row in reversed(receipts)
+                           if request_id and row.get('kind') == 'watch_authorization'
+                           and row.get('clientRequestId') == request_id), None)
+            if replay:
+                if replay.get('requestSignature') != request_signature:
+                    raise ValueError('相同请求编号的值守范围不一致')
+                return {'updated': rows[index], 'receipt': replay, 'noChange': True,
+                        'workflows': None}
+            expected_watch = str(body.get('watchStateFingerprint') or '')
+            if expected_watch and expected_watch != _research_watch_scope_fingerprint(rows[index]):
+                raise ValueError('值守状态已经变化，请重新核对约定')
             rows[index] = confirm_research_watch(rows[index], live_preview,
                                                  body.get('confirmations'), now_bj())
             current['data']['research_workflows'] = rows[-PROFILE_LIST_LIMITS['research_workflows']:]
+            receipt = {
+                'id': 'workflow-watch:' + secrets.token_urlsafe(14),
+                'kind': 'watch_authorization', 'workflowId': workflow_id,
+                'clientRequestId': request_id or None,
+                'requestSignature': request_signature,
+                'previewId': live_preview.get('previewId'),
+                'authorizedAt': now_bj().isoformat(timespec='seconds'),
+                'nextCheckAt': (rows[index].get('watch') or {}).get('nextCheckAt'),
+                'expiresAt': (rows[index].get('watch') or {}).get('expiresAt'),
+                'status': 'active',
+            }
+            receipts.append(receipt)
+            current['data']['research_workflow_receipts'] = receipts[
+                -PROFILE_LIST_LIMITS['research_workflow_receipts']:]
             saved = _write_profile_unlocked(current)
         _event_service_wake.set()
-        return {'updated': rows[index], 'workflows': research_workflows_status(saved)}
+        return {'updated': rows[index], 'receipt': receipt, 'noChange': False,
+                'workflows': research_workflows_status(saved)}
     if clean_action in {'watch_pause', 'watch_resume', 'watch_stop'}:
         with _profile_lock:
             current = _read_profile_unlocked()
@@ -6348,6 +8737,7 @@ def mutate_research_workflow(action, payload=None):
             if index < 0:
                 raise ValueError('研究流程不存在')
             rows[index], run = record_workflow_run(rows[index], source_results, now_bj())
+            run['trigger'] = 'manual'
             current['data']['research_workflows'] = rows[-PROFILE_LIST_LIMITS['research_workflows']:]
             saved = _write_profile_unlocked(current)
         return {'run': run, 'workflows': research_workflows_status(saved)}
@@ -6480,8 +8870,194 @@ def normalize_research_cockpit_preferences(source=None):
             'pinned': row.get('pinned') is True,
             'snoozedUntil': str(row.get('snoozedUntil') or '')[:40] or None,
             'updatedAt': str(row.get('updatedAt') or '')[:40] or None,
+            'provenance': ('explicit_user' if row.get('provenance') == 'explicit_user'
+                           else 'legacy_user_control'),
+            'surface': str(row.get('surface') or '')[:40] or None,
         }
-    return {'schema': 1, 'overrides': clean}
+    continuity_raw = value.get('continuity') if isinstance(value.get('continuity'), dict) else {}
+    active_task_key = str(continuity_raw.get('activeTaskKey') or '').strip()[:180]
+    continuity = {
+        'activeTaskKey': active_task_key or None,
+        'activatedFingerprint': str(continuity_raw.get('activatedFingerprint') or '').strip()[:64] or None,
+        'activatedAt': str(continuity_raw.get('activatedAt') or '')[:40] or None,
+        'lastTouchedAt': str(continuity_raw.get('lastTouchedAt') or '')[:40] or None,
+        'surface': str(continuity_raw.get('surface') or '')[:40] or None,
+        'provenance': ('explicit_user' if continuity_raw.get('provenance') == 'explicit_user'
+                       else 'product_default'),
+    }
+    global_raw = value.get('global') if isinstance(value.get('global'), dict) else {}
+    resume_mode = str(global_raw.get('resumeMode') or '')
+    if resume_mode not in {'explicit_only', 'off'}:
+        resume_mode = 'explicit_only'
+    global_preferences = {
+        'resumeMode': resume_mode,
+        'provenance': ('explicit_user' if global_raw.get('provenance') == 'explicit_user'
+                       else 'product_default'),
+        'updatedAt': str(global_raw.get('updatedAt') or '')[:40] or None,
+    }
+    return {'schema': 2, 'overrides': clean, 'continuity': continuity,
+            'global': global_preferences}
+
+
+def _cockpit_task_identity(item, material_state=None):
+    source_type = str(item.get('sourceType') or '')[:40]
+    source_id = str(item.get('sourceId') or '')[:160]
+    entity_type = {
+        'hypothesis': 'research_hypothesis',
+        'workflow': 'research_workflow',
+        'attention': 'attention_group',
+        'data_health': 'data_component',
+        'research_suggestion': 'research_suggestion',
+        'watchlist': 'watchlist_item',
+        'service_effect': 'service_recommendation',
+    }.get(source_type, source_type or 'research_item')
+    stable_material = material_state if isinstance(material_state, dict) and material_state else {
+        'status': (item.get('evidence') or {}).get('status'),
+        'nextActionType': (item.get('nextAction') or {}).get('type'),
+    }
+    entity_ref = {'type': entity_type, 'id': source_id}
+    fingerprint = _chat_hash({
+        'identityVersion': 'research-task-v1',
+        'entityRef': entity_ref,
+        'materialState': stable_material,
+        'nextActionType': (item.get('nextAction') or {}).get('type'),
+    })
+    return entity_ref, fingerprint
+
+
+def _research_task_result(workflow, run=None):
+    """Project one saved result card into a bounded UI/chat envelope.
+
+    The workflow run remains the only source of truth. Raw evidence and any
+    account-like fields are deliberately excluded from this projection.
+    """
+    source = workflow if isinstance(workflow, dict) else {}
+    selected_run = run if isinstance(run, dict) else None
+    if selected_run is None:
+        values = [row for row in (source.get('runs') or []) if isinstance(row, dict)]
+        selected_run = values[-1] if values else {}
+    card = selected_run.get('resultCard') if isinstance(selected_run.get('resultCard'), dict) else {}
+    if not card:
+        return None
+    summary = card.get('summary') if isinstance(card.get('summary'), dict) else {}
+    readiness = card.get('readiness') if isinstance(card.get('readiness'), dict) else {}
+    target = card.get('target') if isinstance(card.get('target'), dict) else (
+        source.get('target') if isinstance(source.get('target'), dict) else {})
+    workflow_id = str(source.get('id') or card.get('workflowId') or '')[:180]
+    run_id = str(selected_run.get('id') or card.get('runId') or '')[:180]
+    fingerprint = _chat_hash({
+        'modelVersion': 'research-task-result-v1',
+        'workflowId': workflow_id,
+        'runId': run_id,
+        'contentHash': card.get('contentHash'),
+        'cardVersion': card.get('modelVersion'),
+    })
+    technical = card.get('technicalAnalysis') if isinstance(card.get('technicalAnalysis'), dict) else {}
+    return {
+        'modelVersion': 'research-task-result-v1',
+        'type': 'research_workflow_result',
+        'taskKey': 'workflow:' + workflow_id,
+        'workflowId': workflow_id,
+        'runId': run_id,
+        'resultFingerprint': fingerprint,
+        'title': str(card.get('title') or source.get('title') or '研究结果')[:180],
+        'question': str(card.get('question') or source.get('question') or '')[:800],
+        'target': {
+            'type': str(target.get('type') or '')[:30],
+            'code': str(target.get('code') or '')[:20],
+            'name': str(target.get('name') or '')[:100],
+        },
+        'dataAsOf': str(selected_run.get('ranAt') or card.get('generatedAt') or '')[:40],
+        'readiness': {
+            'status': str(readiness.get('status') or 'needs_review')[:40],
+            'label': str(readiness.get('label') or '待核对')[:80],
+            'headline': str(readiness.get('headline') or '研究结果已返回')[:240],
+            'summary': str(readiness.get('summary') or '')[:600],
+        },
+        'summary': {
+            key: max(0, int(summary.get(key) or 0)) for key in (
+                'selectedSources', 'usableSources', 'degradedSources', 'evidenceItems',
+                'staleItems', 'gapCount', 'sameUpstreamGroups')
+        },
+        'keyFacts': [{
+            'sourceId': str(row.get('sourceId') or '')[:80],
+            'title': str(row.get('title') or '')[:240],
+            'detail': str(row.get('detail') or '')[:500],
+            'asOf': str(row.get('asOf') or '')[:80],
+        } for row in (card.get('keyFacts') or [])[:6] if isinstance(row, dict)],
+        'technicalAnalysis': {
+            'modelVersion': str(technical.get('modelVersion') or '')[:80],
+            'status': str(technical.get('status') or '')[:40],
+            'sourceId': str(technical.get('sourceId') or '')[:80],
+            'observations': int(technical.get('observations') or 0),
+            'asOf': str(technical.get('asOf') or '')[:40],
+            'lastClose': technical.get('lastClose'),
+            'movingAverages': [dict(row) for row in (technical.get('movingAverages') or [])[:5]
+                               if isinstance(row, dict)],
+            'volume': dict(technical.get('volume') or {})
+                      if isinstance(technical.get('volume'), dict) else {},
+            'rsi14': technical.get('rsi14'),
+            'atr14': technical.get('atr14'),
+            'atrPct': technical.get('atrPct'),
+            'macd': dict(technical.get('macd') or {})
+                    if isinstance(technical.get('macd'), dict) else {},
+            'bollinger': dict(technical.get('bollinger') or {})
+                         if isinstance(technical.get('bollinger'), dict) else {},
+            'referenceLevels': [dict(row) for row in (technical.get('referenceLevels') or [])[:3]
+                                if isinstance(row, dict)],
+            'boundary': str(technical.get('boundary') or '')[:300],
+        } if technical else {},
+        'limitations': [str(value)[:300] for value in (card.get('limitations') or [])[:6]],
+        'nextChecks': [str(value)[:300] for value in (card.get('nextChecks') or [])[:5]],
+        'reviewState': str(card.get('reviewState') or 'waiting_for_user')[:40],
+        'factsRequireReview': True,
+        'automaticConclusion': False,
+        'automaticCompletion': False,
+        'automaticTradingAction': False,
+        'contextRef': {
+            'type': 'research_workflow_result',
+            'workflowId': workflow_id,
+            'runId': run_id,
+            'resultFingerprint': fingerprint,
+        },
+        'targetRef': {
+            'page': 'strategy', 'entityType': 'research_workflow',
+            'entityId': workflow_id, 'runId': run_id, 'view': 'latest_result',
+        },
+        'boundary': '来源读取已经结束，但研究问题是否成立仍需人工判断；不包含账户、持仓、委托或交易动作。',
+    }
+
+
+def _cockpit_nudge_eligible(item):
+    return bool(
+        (item.get('sourceType') == 'attention' and item.get('attentionPriority') == 'high')
+        or (item.get('sourceType') == 'hypothesis'
+            and (item.get('nextAction') or {}).get('type') == 'review')
+        or (item.get('sourceType') == 'workflow'
+            and (item.get('nextAction') or {}).get('type') in {'review_workflow', 'view_result'}))
+
+
+def _compact_nudge_receipts(rows, live_fingerprints, limit=None, current=None):
+    """Keep newest receipts plus each live task's acknowledgement or active snooze."""
+    cap = int(limit or PROFILE_LIST_LIMITS['research_cockpit_nudge_receipts'])
+    current_time = current if isinstance(current, datetime) else now_bj()
+    values = [row for row in rows if isinstance(row, dict) and row.get('fingerprint')]
+    required = {}
+    for row in reversed(values):
+        fingerprint = row.get('fingerprint')
+        if fingerprint not in live_fingerprints or fingerprint in required:
+            continue
+        is_acknowledged = row.get('action') == 'acknowledge'
+        is_active_snooze = (row.get('action') == 'snooze'
+                            and _cockpit_snoozed(row.get('snoozedUntil'), current_time))
+        if is_acknowledged or is_active_snooze:
+            required[fingerprint] = row
+    required_ids = {str(row.get('id') or row.get('clientRequestId') or '')
+                    for row in required.values()}
+    optional = [row for row in values
+                if str(row.get('id') or row.get('clientRequestId') or '') not in required_ids]
+    keep_optional = max(0, cap - len(required))
+    return (optional[-keep_optional:] if keep_optional else []) + list(required.values())[-cap:]
 
 
 def _cockpit_snoozed(value, current):
@@ -6511,6 +9087,8 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
     data = data if isinstance(data, dict) else {}
     preferences = normalize_research_cockpit_preferences(
         data.get('research_cockpit_preferences'))
+    nudge_receipts = [row for row in (data.get('research_cockpit_nudge_receipts') or [])
+                      if isinstance(row, dict) and row.get('fingerprint')]
     overrides = preferences['overrides']
     hypothesis_state = (hypothesis_snapshot(data.get('research_hypotheses') or [], now)
                         if hypothesis_snapshot is not None else {
@@ -6558,6 +9136,37 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
         if not item_id:
             return
         control = overrides.get(item_id) or {}
+        material_state = item.pop('nudgeMaterial', {})
+        if not isinstance(item.get('target'), dict):
+            if item.get('sourceType') == 'hypothesis':
+                item['target'] = {'page': 'strategy', 'entityType': 'research_hypothesis',
+                                  'entityId': str(item.get('sourceId') or ''), 'view': 'review'}
+            elif item.get('sourceType') == 'workflow':
+                item['target'] = {'page': 'strategy', 'entityType': 'research_workflow',
+                                  'entityId': str(item.get('sourceId') or ''),
+                                  'runId': str((item.get('nextAction') or {}).get('runId') or '')[:180],
+                                  'view': 'latest_result'}
+            elif item.get('sourceType') == 'attention':
+                item['target'] = (item.get('nextAction') or {}).get('target')
+            elif item.get('sourceType') == 'data_health':
+                item['target'] = {'page': str((item.get('nextAction') or {}).get('page') or 'datasrc'),
+                                  'entityType': 'data_component',
+                                  'entityId': str(item.get('sourceId') or ''), 'view': 'diagnostics'}
+            else:
+                item['target'] = {'page': str((item.get('nextAction') or {}).get('page') or 'overview')}
+        entity_ref, state_fingerprint = _cockpit_task_identity(item, material_state)
+        nudge_fingerprint = state_fingerprint[:24]
+        relevant_receipts = [row for row in nudge_receipts
+                             if row.get('fingerprint') == nudge_fingerprint]
+        latest_receipt = relevant_receipts[-1] if relevant_receipts else None
+        nudge_state = 'new'
+        if any(row.get('action') == 'acknowledge' for row in relevant_receipts):
+            nudge_state = 'acknowledged'
+        elif latest_receipt and latest_receipt.get('action') == 'snooze':
+            nudge_state = ('snoozed' if _cockpit_snoozed(latest_receipt.get('snoozedUntil'), now)
+                           else 'new')
+        elif latest_receipt and latest_receipt.get('action') == 'open':
+            nudge_state = 'seen'
         default_score = max(0, min(100, int(item.get('defaultScore') or 0)))
         adjustment = max(-30, min(30, int(control.get('adjustment') or 0)))
         score = max(0, min(100, default_score + adjustment))
@@ -6569,6 +9178,10 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
                           pinned=pinned, snoozed=snoozed,
                           snoozedUntil=control.get('snoozedUntil'),
                           userAdjusted=bool(adjustment or pinned or snoozed),
+                          taskKey=item_id, entityRef=entity_ref,
+                          stateFingerprint=state_fingerprint,
+                          nudgeFingerprint=nudge_fingerprint,
+                          nudgeState=nudge_state,
                           priorityBasis='transparent-rules-plus-explicit-user-adjustment'))
 
     for row in open_hypotheses:
@@ -6580,6 +9193,9 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
                        if isinstance(watch, dict) and watch.get('code')]
         fallback_title = ('复盘 %s 相关事件研究假设' % ' / '.join(watch_codes[:3])
                           if watch_codes else '复盘已保存的事件研究假设')
+        unreadable_history = (
+            not _readable_research_text(row.get('statement'))
+            or not _readable_research_text((row.get('baseline') or {}).get('title')))
         reasons = [{'label': '你已明确保存这条研究假设', 'points': 30,
                     'basis': 'explicit-user-record'}]
         if due:
@@ -6595,21 +9211,36 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
         if watches:
             reasons.append({'label': '关联 %d 只自选' % len(watches), 'points': 8,
                             'basis': 'explicit-watchlist-link'})
-        score = 15 + sum(int(reason['points']) for reason in reasons)
+        score = 20 if unreadable_history else 15 + sum(int(reason['points']) for reason in reasons)
         append_item({
             'id': 'hypothesis:' + hypothesis_id, 'sourceType': 'hypothesis',
             'sourceId': hypothesis_id,
-            'title': _cockpit_readable(row.get('statement'), fallback_title),
-            'subtitle': _cockpit_readable((row.get('baseline') or {}).get('title'),
-                                          '创建于 %s' % str(row.get('createdAt') or '')[:10], 120),
+            'title': ('一条历史研究假设文字不可读' if unreadable_history
+                      else _cockpit_readable(row.get('statement'), fallback_title)),
+            'subtitle': (('%s；原始档案保持不变' % fallback_title)
+                         if unreadable_history else _cockpit_readable(
+                             (row.get('baseline') or {}).get('title'),
+                             '创建于 %s' % str(row.get('createdAt') or '')[:10], 120)),
             'defaultScore': score, 'reasons': reasons,
             'evidence': {'available': len(evidence),
                          'status': '待复盘' if due else ('已开始收集' if evidence else '尚未收集'),
                          'missing': list((row.get('evidenceState') or {}).get('errors') or [])[:3]},
-            'nextAction': {'type': 'review' if due else 'collect_evidence',
-                           'label': '填写复盘结论' if due else ('核对候选证据' if evidence else '收集候选证据'),
+            'nextAction': {'type': 'inspect_history' if unreadable_history else ('review' if due else 'collect_evidence'),
+                           'label': '查看可用信息' if unreadable_history else ('填写复盘结论' if due else ('核对候选证据' if evidence else '收集候选证据')),
                            'page': 'strategy'},
             'origin': '用户明确保存的研究假设',
+            'dataAsOf': str(row.get('reviewAt') or row.get('createdAt') or '')[:40],
+            'sourceLabel': '你明确保存的研究假设与候选证据',
+            'displayQuality': ({'state': 'legacy_unreadable', 'rawRecordPreserved': True,
+                                'inferredMeaning': False} if unreadable_history else {'state': 'readable'}),
+            'nudgeMaterial': {
+                'status': row.get('effectiveStatus'),
+                'displayQuality': 'legacy_unreadable' if unreadable_history else 'readable',
+                'reviewAt': row.get('reviewAt'),
+                'evidenceIds': sorted(str(item.get('id') or item.get('contentHash') or '')
+                                      for item in evidence if isinstance(item, dict)),
+                'errors': sorted(str(value) for value in (row.get('evidenceState') or {}).get('errors') or []),
+            },
             'memoryHints': list(related_memories.get(hypothesis_id) or [])[:3],
         })
 
@@ -6623,15 +9254,23 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
         card = latest.get('resultCard') if isinstance(latest, dict) else {}
         card = card if isinstance(card, dict) else {}
         card_summary = card.get('summary') if isinstance(card.get('summary'), dict) else {}
+        task_result = _research_task_result(row, latest) if card else None
         due = status == 'review_due'
         never_run = not runs
         paused = status == 'paused'
+        manual_result = bool(task_result and latest.get('trigger') == 'manual')
         if due:
             score, label, action_type = 86, '填写研究复盘', 'review_workflow'
             evidence_status = '观察窗口已到期'
         elif never_run:
             score, label, action_type = 66, '检查后手动运行', 'open_workflow'
             evidence_status = '已创建，尚未读取来源'
+        elif manual_result:
+            usable = int(card_summary.get('usableSources') or 0)
+            selected = int(card_summary.get('selectedSources') or 0)
+            degraded = usable < selected or int(card_summary.get('gapCount') or 0) > 0
+            score, label, action_type = (68 if degraded else 62), '查看本次研究结果', 'view_result'
+            evidence_status = ('来源读取部分完成' if degraded else '来源读取完成')
         elif paused:
             score, label, action_type = 48, '查看已暂停流程', 'open_workflow'
             evidence_status = '已暂停'
@@ -6662,11 +9301,22 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
                 'status': evidence_status, 'missing': gaps,
             },
             'nextAction': {'type': action_type, 'label': label, 'page': 'strategy',
-                           'workflowId': str(row.get('id') or '')},
+                           'workflowId': str(row.get('id') or ''),
+                           'runId': str((latest or {}).get('id') or '')[:180]},
             'origin': '你明确创建的研究流程',
+            'dataAsOf': str((latest or {}).get('ranAt') or (latest or {}).get('completedAt')
+                            or (latest or {}).get('createdAt')
+                            or row.get('createdAt') or '')[:40],
+            'sourceLabel': '你明确创建的研究流程及已确认来源',
+            'nudgeMaterial': {
+                'status': status, 'reviewAt': row.get('reviewAt'),
+                'latestRunId': (latest or {}).get('id'),
+                'resultHash': card.get('contentHash'),
+            },
             'handoff': {'stage': ('review_due' if due else 'created' if never_run else
                                   'paused' if paused else 'ran'),
                         'runCount': len(runs), 'workflowId': str(row.get('id') or '')},
+            'taskResult': task_result,
         })
 
     now_ms = int(now.timestamp() * 1000)
@@ -6680,6 +9330,8 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
               if build_attention_triage is not None else {'groups': []})
     pending_attention = triage.get('groups') or []
     for row in pending_attention[:3]:
+        if row.get('actionable') is False:
+            continue
         high = row.get('priority') == 'high'
         grouped = row.get('type') == 'cluster'
         append_item({
@@ -6697,6 +9349,15 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
                            'page': str((row.get('target') or {}).get('page') or row.get('page') or 'overview')[:30],
                            'target': row.get('target')},
             'origin': '你开启的提醒或事件服务',
+            'dataAsOf': (datetime.fromtimestamp(int(row.get('createdAt') or 0) / 1000, BJC)
+                         .isoformat(timespec='seconds') if int(row.get('createdAt') or 0) > 0 else ''),
+            'sourceLabel': ('、'.join(row.get('sources') or [])[:120]
+                            or _cockpit_readable(row.get('reason'), '你明确开启的提醒规则', 120)),
+            'attentionPriority': row.get('priority') or 'medium',
+            'nudgeMaterial': {
+                'targetFingerprint': (row.get('target') or {}).get('fingerprint'),
+                'memberIds': sorted(str(value) for value in (row.get('memberIds') or [])),
+            },
             'attentionMembers': list(row.get('memberIds') or [])[:24],
             'disposition': row.get('disposition'),
         })
@@ -6791,6 +9452,93 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
     items.sort(key=lambda row: (0 if row['pinned'] else 1, 1 if row['snoozed'] else 0,
                                 -row['score'], row['title']))
     visible = [row for row in items if not row['snoozed']]
+    all_nudge_candidates = [row for row in visible if _cockpit_nudge_eligible(row)]
+    nudge_candidates = [row for row in all_nudge_candidates if row.get('nudgeState') == 'new']
+    nudge_candidates.sort(key=lambda row: (
+        0 if row.get('sourceType') == 'attention' else 1,
+        str(row.get('dataAsOf') or ''), -int(row.get('score') or 0),
+    ))
+    nudge_item = nudge_candidates[0] if nudge_candidates else None
+    nudge = None
+    if nudge_item:
+        nudge = {
+            'state': nudge_item.get('nudgeState'),
+            'itemId': nudge_item.get('id'),
+            'taskKey': nudge_item.get('taskKey'),
+            'fingerprint': nudge_item.get('nudgeFingerprint'),
+            'stateFingerprint': nudge_item.get('stateFingerprint'),
+            'kind': nudge_item.get('sourceType'),
+            'sourceType': nudge_item.get('sourceType'),
+            'sourceId': nudge_item.get('sourceId'),
+            'title': nudge_item.get('title'),
+            'reason': str(((nudge_item.get('reasons') or [{}])[0]).get('label') or '')[:180],
+            'dataAsOf': nudge_item.get('dataAsOf'),
+            'sourceLabel': nudge_item.get('sourceLabel') or nudge_item.get('origin'),
+            'evidence': nudge_item.get('evidence'),
+            'nextAction': nudge_item.get('nextAction'),
+            'target': nudge_item.get('target'),
+            'taskResult': nudge_item.get('taskResult'),
+            'attentionMembers': nudge_item.get('attentionMembers'),
+            'disposition': nudge_item.get('disposition'),
+            'snoozedUntil': nudge_item.get('snoozedUntil'),
+            'automaticAiCall': False,
+            'automaticTradingActions': False,
+            'contract': {
+                'acknowledgeCompletesTask': False,
+                'snoozeChangesSource': False,
+                'tradingAllowed': False,
+            },
+        }
+    disposed_nudges = [row for row in all_nudge_candidates if row.get('nudgeState') != 'new']
+    disposed_nudges.sort(key=lambda row: (
+        0 if row.get('sourceType') == 'attention' else 1,
+        str(row.get('dataAsOf') or ''), -int(row.get('score') or 0),
+    ))
+    last_disposition = None
+    if disposed_nudges:
+        row = disposed_nudges[0]
+        last_disposition = {
+            'taskKey': row.get('taskKey'), 'fingerprint': row.get('stateFingerprint'),
+            'state': row.get('nudgeState'), 'title': row.get('title'),
+        }
+    continuity_pref = preferences.get('continuity') or {}
+    active_task_key = continuity_pref.get('activeTaskKey')
+    active_item = next((row for row in items if row.get('taskKey') == active_task_key), None)
+    continuity_status = 'none'
+    resume_task = None
+    if active_task_key and (preferences.get('global') or {}).get('resumeMode') == 'off':
+        continuity_status = 'disabled'
+    elif active_task_key and not active_item:
+        continuity_status = 'source_closed'
+    elif active_item:
+        same_state = (active_item.get('stateFingerprint')
+                      == continuity_pref.get('activatedFingerprint'))
+        continuity_status = ('snoozed' if active_item.get('snoozed') else
+                             'ready' if same_state else 'changed')
+        resume_task = {
+            'taskKey': active_item.get('taskKey'),
+            'stateFingerprint': active_item.get('stateFingerprint'),
+            'changed': not same_state,
+            'kind': active_item.get('sourceType'),
+            'title': active_item.get('title'),
+            'reason': str(((active_item.get('reasons') or [{}])[0]).get('label') or '')[:180],
+            'dataAsOf': active_item.get('dataAsOf'),
+            'sourceLabel': active_item.get('sourceLabel') or active_item.get('origin'),
+            'evidence': active_item.get('evidence'),
+            'nextAction': active_item.get('nextAction'),
+            'target': active_item.get('target'),
+            'taskResult': active_item.get('taskResult'),
+        }
+    continuity = {
+        'status': continuity_status,
+        'activeTaskKey': active_task_key,
+        'activatedFingerprint': continuity_pref.get('activatedFingerprint'),
+        'currentFingerprint': active_item.get('stateFingerprint') if active_item else None,
+        'changed': continuity_status == 'changed',
+        'resumeTask': resume_task,
+        'contract': {'derivedFromSource': True, 'completionOwnedBySource': True,
+                     'aiCalled': False, 'tradingAllowed': False},
+    }
     summary = {
         'total': len(items), 'now': sum(1 for row in visible if row['level'] == 'now'),
         'next': sum(1 for row in visible if row['level'] == 'next'),
@@ -6800,8 +9548,10 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
     }
     hypothesis_summary = hypothesis_state.get('summary') or {}
     return {
-        'schema': 1, 'generatedAt': now.isoformat(timespec='seconds'),
+        'schema': 2, 'generatedAt': now.isoformat(timespec='seconds'),
         'summary': summary, 'focus': visible[:5], 'items': items[:30],
+        'nudge': nudge, 'lastNudgeDisposition': last_disposition,
+        'continuity': continuity,
         'map': {
             'watchlist': {'total': len(watches), 'withOpenHypothesis': len(active_watch_codes)},
             'hypotheses': {'observing': int(hypothesis_summary.get('observing') or 0),
@@ -6824,24 +9574,320 @@ def research_cockpit_status(profile=None, current=None, diagnostics=None):
     }
 
 
+def _whale_desk_task(task, role, is_nudge=False):
+    """Project one existing cockpit task without inventing a second priority model."""
+    row = task if isinstance(task, dict) else {}
+    if not row:
+        return None
+    task_key = str(row.get('taskKey') or row.get('itemId') or row.get('id') or '')[:180]
+    if not task_key:
+        return None
+    evidence = row.get('evidence') if isinstance(row.get('evidence'), dict) else {}
+    next_action = row.get('nextAction') if isinstance(row.get('nextAction'), dict) else {}
+    target = row.get('target') if isinstance(row.get('target'), dict) else None
+    task_result = row.get('taskResult') if isinstance(row.get('taskResult'), dict) else None
+    return {
+        'taskKey': task_key,
+        'itemId': str(row.get('itemId') or row.get('id') or task_key)[:180],
+        'role': str(role or 'focus')[:24],
+        'isNudge': bool(is_nudge),
+        'fingerprint': str(row.get('fingerprint') or row.get('nudgeFingerprint') or '')[:64] or None,
+        'stateFingerprint': str(row.get('stateFingerprint') or '')[:64] or None,
+        'sourceType': str(row.get('sourceType') or row.get('kind') or '')[:40] or None,
+        'sourceId': str(row.get('sourceId') or '')[:180] or None,
+        'sourceLabel': str(row.get('sourceLabel') or row.get('origin') or '本机研究记录')[:120],
+        'title': _cockpit_readable(row.get('title'), '有一项研究任务需要处理'),
+        'reason': _cockpit_readable(
+            row.get('reason') or str(((row.get('reasons') or [{}])[0]).get('label') or ''),
+            '这项任务来自你的明确关注。'),
+        'dataAsOf': str(row.get('dataAsOf') or '')[:40] or None,
+        'evidence': {
+            'available': max(0, int(evidence.get('available') or 0)),
+            'status': _cockpit_readable(evidence.get('status'), '等待核对', 80),
+            'missing': [_cockpit_readable(item, '待补充', 100)
+                        for item in (evidence.get('missing') or [])[:2]],
+        },
+        'nextAction': {
+            'type': str(next_action.get('type') or 'view')[:40],
+            'label': _cockpit_readable(next_action.get('label'), '查看详情', 80),
+            'page': str(next_action.get('page') or 'overview')[:30],
+            **({'workflowId': str(next_action.get('workflowId'))[:180]}
+               if next_action.get('workflowId') else {}),
+            **({'runId': str(next_action.get('runId'))[:180]}
+               if next_action.get('runId') else {}),
+            **({'suggestionId': str(next_action.get('suggestionId'))[:180]}
+               if next_action.get('suggestionId') else {}),
+        },
+        'target': target,
+        'taskResult': task_result,
+        'changed': bool(row.get('changed')),
+    }
+
+
+def whale_service_desk_status(profile=None, current=None, diagnostics=None):
+    """Build the read-only home/Whale projection from one saved-profile generation.
+
+    Runtime caches are sampled after the profile and can advance independently, so
+    each service keeps its own checked timestamp. This endpoint never probes a
+    provider, fetches market data, invokes AI, or writes user state.
+    """
+    now = (current if isinstance(current, datetime) else now_bj()).astimezone(BJC)
+    document = profile if isinstance(profile, dict) else load_profile()
+    report = diagnostics if isinstance(diagnostics, dict) else build_product_diagnostics(record=False)
+    cockpit = research_cockpit_status(document, now, report)
+    inventory = service_inventory_status(now, document)
+
+    nudge = cockpit.get('nudge') if isinstance(cockpit.get('nudge'), dict) else None
+    continuity = cockpit.get('continuity') if isinstance(cockpit.get('continuity'), dict) else {}
+    resume = continuity.get('resumeTask') if isinstance(continuity.get('resumeTask'), dict) else None
+    focus = [row for row in (cockpit.get('focus') or []) if isinstance(row, dict)]
+    if nudge and isinstance(nudge.get('taskResult'), dict):
+        primary = _whale_desk_task(nudge, 'result', True)
+    elif resume and continuity.get('status') in {'ready', 'changed'}:
+        primary = _whale_desk_task(resume, 'continuity', False)
+    elif nudge:
+        primary = _whale_desk_task(nudge, 'nudge', True)
+    else:
+        # A ranked research queue is not itself an interruption-worthy event.
+        # Keep ordinary focus items discoverable in the expanded queue only.
+        primary = None
+
+    groups = []
+    for row in inventory.get('groups') or []:
+        if not isinstance(row, dict):
+            continue
+        health = row.get('health') if isinstance(row.get('health'), dict) else {}
+        groups.append({
+            'id': str(row.get('id') or '')[:40],
+            'label': str(row.get('label') or '主动服务')[:80],
+            'status': str(row.get('status') or 'off')[:30],
+            'statusLabel': str(row.get('statusLabel') or health.get('label') or '未开启')[:40],
+            'activeCount': max(0, int(row.get('activeCount') or 0)),
+            'attentionCount': max(0, int(row.get('attentionCount') or 0)),
+            'configuredCount': max(0, int(row.get('configuredCount') or 0)),
+            'summary': str(row.get('summary') or '')[:180],
+            'nextAt': str(row.get('nextAt') or '')[:40] or None,
+            'lastCheckedAt': str(row.get('lastCheckedAt') or '')[:40] or None,
+            'health': {
+                'state': str(health.get('state') or row.get('status') or 'off')[:30],
+                'label': str(health.get('label') or row.get('statusLabel') or '未开启')[:40],
+                'reason': str(health.get('reason') or '')[:180] or None,
+            },
+            'stateFingerprint': str(row.get('stateFingerprint') or '')[:64] or None,
+        })
+    issues = [row for row in groups if row['status'] in {'blocked', 'degraded'}]
+    issues.sort(key=lambda row: (0 if row['status'] == 'blocked' else 1, row['label']))
+    next_service = min((row for row in groups if row.get('nextAt')),
+                       key=lambda row: row['nextAt'], default=None)
+    attention_rows = []
+    seen_attention = set()
+    for row in cockpit.get('items') or []:
+        if not isinstance(row, dict) or row.get('sourceType') != 'attention' or row.get('snoozed'):
+            continue
+        key = str(row.get('taskKey') or row.get('id') or '')[:180]
+        if not key or key in seen_attention:
+            continue
+        seen_attention.add(key)
+        projected = _whale_desk_task(row, 'attention', False)
+        if projected:
+            attention_rows.append(projected)
+        if len(attention_rows) >= 3:
+            break
+
+    summary = inventory.get('summary') if isinstance(inventory.get('summary'), dict) else {}
+    visible_fingerprint = _chat_hash({
+        'primary': primary,
+        'attention': attention_rows,
+        'serviceSummary': summary,
+        'services': groups,
+    })
+    return {
+        'schema': 1,
+        'modelVersion': 'whale-service-desk-v1',
+        'asOf': now.isoformat(timespec='seconds'),
+        'profileRevision': int(document.get('revision') or 0),
+        'contentFingerprint': visible_fingerprint,
+        'primaryTask': primary,
+        'attention': {
+            'pending': max(0, int((inventory.get('delivery') or {}).get('pendingAttention') or 0)),
+            'top': attention_rows,
+        },
+        'services': {
+            'summary': {
+                'activeCount': max(0, int(summary.get('activeCount') or 0)),
+                'configuredCount': max(0, int(summary.get('configuredCount') or 0)),
+                'attentionCount': max(0, int(summary.get('attentionCount') or 0)),
+                'text': str(summary.get('text') or '主动服务状态已核对')[:180],
+            },
+            'groups': groups,
+            'issue': issues[0] if issues else None,
+            'next': next_service,
+            'delivery': inventory.get('delivery') or {},
+        },
+        'research': {
+            'summary': cockpit.get('summary') or {},
+            'focus': focus[:3],
+            'items': cockpit.get('items') or [],
+            'nudge': nudge,
+            'continuity': continuity,
+            'map': cockpit.get('map') or {},
+            'preferences': cockpit.get('preferences') or {},
+            'boundary': cockpit.get('boundary'),
+        },
+        'contract': {
+            'readOnly': True,
+            'profileMutation': False,
+            'networkProbe': False,
+            'marketFetch': False,
+            'aiInvocation': False,
+            'automaticTrading': False,
+            'primaryTaskDerivedFromResearchCockpit': True,
+        },
+        'boundary': ('只读汇总同一份本机用户档案与现有运行缓存；不会因打开首页而访问新来源、'
+                     '调用 AI、修改任务或执行交易。'),
+    }
+
+
 def mutate_research_cockpit(action, payload=None):
     """Apply reversible user controls without changing source research records."""
     body = payload if isinstance(payload, dict) else {}
     clean_action = str(action or '').strip()
-    item_id = str(body.get('itemId') or '').strip()[:180]
+    item_id = str(body.get('taskKey') or body.get('itemId') or '').strip()[:180]
     if not item_id:
         raise ValueError('研究任务标识不能为空')
-    live = research_cockpit_status()
-    if not any(row.get('id') == item_id for row in live.get('items') or []):
-        raise ValueError('该研究任务已变化，请刷新后重试')
+    now = now_bj()
+    diagnostics = build_product_diagnostics(record=False)
     with _profile_lock:
         current = _read_profile_unlocked()
+        new_actions = {'activate_task', 'clear_active_task', 'set_task_preference'}
+        request_id = ''
+        fingerprint = ''
+        request_signature = ''
+        normalized_patch = {}
+        receipts = []
+        if clean_action in new_actions:
+            request_id = str(body.get('clientRequestId') or '').strip()[:100]
+            fingerprint = str(body.get('stateFingerprint') or '').strip()[:64]
+            if not request_id:
+                raise ValueError('请求标识不能为空')
+            if clean_action == 'set_task_preference':
+                patch_value = body.get('patch') if isinstance(body.get('patch'), dict) else {}
+                allowed = {'priorityAdjustment', 'pinned', 'snoozePreset'}
+                if not patch_value or set(patch_value) - allowed:
+                    raise ValueError('请提供一项明确的研究队列调整')
+                if 'priorityAdjustment' in patch_value:
+                    adjustment = patch_value['priorityAdjustment']
+                    if isinstance(adjustment, bool) or not isinstance(adjustment, int):
+                        raise ValueError('优先级调整必须是 -30 至 30 的整数')
+                    if adjustment < -30 or adjustment > 30:
+                        raise ValueError('优先级调整必须在 -30 至 30 之间')
+                    normalized_patch['priorityAdjustment'] = adjustment
+                if 'pinned' in patch_value:
+                    if not isinstance(patch_value['pinned'], bool):
+                        raise ValueError('置顶设置必须为明确的开或关')
+                    normalized_patch['pinned'] = patch_value['pinned']
+                if 'snoozePreset' in patch_value:
+                    preset = str(patch_value.get('snoozePreset') or '')
+                    if preset not in {'clear', 'one_hour', 'tomorrow_0900'}:
+                        raise ValueError('不支持的稍后设置')
+                    normalized_patch['snoozePreset'] = preset
+            request_signature = _chat_hash({
+                'action': clean_action, 'taskKey': item_id,
+                'stateFingerprint': fingerprint, 'patch': normalized_patch,
+            })
+            receipts = [value for value in
+                        (current['data'].get('research_cockpit_action_receipts') or [])
+                        if isinstance(value, dict)]
+            replay = next((value for value in receipts
+                           if value.get('clientRequestId') == request_id), None)
+            if replay:
+                legacy_match = (replay.get('action') == clean_action
+                                and replay.get('taskKey') == item_id
+                                and str(replay.get('stateFingerprint') or '') == fingerprint)
+                if ((replay.get('requestSignature') and
+                     replay.get('requestSignature') != request_signature)
+                        or (not replay.get('requestSignature') and not legacy_match)):
+                    raise ValueError('这个请求标识已经用于另一项研究操作')
+                return {'profile': current, 'receipt': replay,
+                        'cockpit': research_cockpit_status(
+                            current, current=now, diagnostics=diagnostics)}
+        live = research_cockpit_status(current, current=now, diagnostics=diagnostics)
+        live_item = next((row for row in live.get('items') or []
+                          if row.get('taskKey') == item_id), None)
+        if clean_action != 'clear_active_task' and not live_item:
+            raise ValueError('该研究任务已变化，请刷新后重试')
         prefs = normalize_research_cockpit_preferences(
             current['data'].get('research_cockpit_preferences'))
         overrides = prefs['overrides']
         row = dict(overrides.get(item_id) or {
             'adjustment': 0, 'pinned': False, 'snoozedUntil': None})
-        if clean_action == 'raise_priority':
+        receipt = None
+        changed = True
+        if clean_action in new_actions:
+            if clean_action != 'clear_active_task':
+                if not fingerprint or fingerprint != live_item.get('stateFingerprint'):
+                    raise ValueError('该研究任务已有新变化，请刷新后继续')
+            continuity = dict(prefs.get('continuity') or {})
+            if clean_action == 'activate_task':
+                next_value = {
+                    'activeTaskKey': item_id, 'activatedFingerprint': fingerprint,
+                    'activatedAt': now.isoformat(timespec='seconds'),
+                    'lastTouchedAt': now.isoformat(timespec='seconds'),
+                    'surface': str(body.get('surface') or 'web')[:40],
+                    'provenance': 'explicit_user',
+                }
+                changed = any(continuity.get(key) != value for key, value in next_value.items())
+                prefs['continuity'] = next_value
+            elif clean_action == 'clear_active_task':
+                if continuity.get('activeTaskKey') not in {None, item_id}:
+                    raise ValueError('当前正在继续的是另一项任务')
+                changed = bool(continuity.get('activeTaskKey'))
+                prefs['continuity'] = {
+                    'activeTaskKey': None, 'activatedFingerprint': None,
+                    'activatedAt': None, 'lastTouchedAt': now.isoformat(timespec='seconds'),
+                    'surface': str(body.get('surface') or 'web')[:40],
+                    'provenance': 'explicit_user',
+                }
+            else:
+                if 'priorityAdjustment' in normalized_patch:
+                    row['adjustment'] = normalized_patch['priorityAdjustment']
+                if 'pinned' in normalized_patch:
+                    row['pinned'] = normalized_patch['pinned']
+                preset = normalized_patch.get('snoozePreset')
+                if preset == 'clear':
+                    row['snoozedUntil'] = None
+                elif preset in {'one_hour', 'tomorrow_0900'}:
+                    until = (now + timedelta(hours=1) if preset == 'one_hour'
+                             else (now + timedelta(days=1)).replace(
+                                 hour=9, minute=0, second=0, microsecond=0))
+                    row['snoozedUntil'] = until.isoformat(timespec='seconds')
+                elif preset not in {None, ''}:
+                    raise ValueError('不支持的稍后设置')
+                row['updatedAt'] = now.isoformat(timespec='seconds')
+                row['provenance'] = 'explicit_user'
+                row['surface'] = str(body.get('surface') or 'web')[:40]
+                old_row = overrides.get(item_id) or {}
+                changed = row != old_row
+                overrides[item_id] = row
+                prefs['overrides'] = dict(list(overrides.items())[-100:])
+            receipt = {
+                'id': 'cockpit-' + _chat_hash({'requestId': request_id})[:24],
+                'clientRequestId': request_id, 'action': clean_action,
+                'taskKey': item_id, 'stateFingerprint': fingerprint,
+                'requestSignature': request_signature,
+                'actedAt': now.isoformat(timespec='seconds'), 'noChange': not changed,
+                'snoozedUntil': (row.get('snoozedUntil')
+                                  if clean_action == 'set_task_preference' else None),
+                'contract': {'sourceTaskChanged': False, 'sourceAccessed': False,
+                             'aiCalled': False, 'accountAccess': False,
+                             'tradingAllowed': False},
+            }
+            if changed:
+                current['data']['research_cockpit_preferences'] = prefs
+            current['data']['research_cockpit_action_receipts'] = (
+                receipts + [receipt])[-PROFILE_LIST_LIMITS['research_cockpit_action_receipts']:]
+            saved = _write_profile_unlocked(current)
+        elif clean_action == 'raise_priority':
             row['adjustment'] = min(30, int(row.get('adjustment') or 0) + 10)
         elif clean_action == 'lower_priority':
             row['adjustment'] = max(-30, int(row.get('adjustment') or 0) - 10)
@@ -6856,13 +9902,125 @@ def mutate_research_cockpit(action, payload=None):
             row = None
         else:
             raise ValueError('不支持的研究队列操作')
-        if row is not None:
-            row['updatedAt'] = now_bj().isoformat(timespec='seconds')
-            overrides[item_id] = row
-        prefs['overrides'] = dict(list(overrides.items())[-100:])
-        current['data']['research_cockpit_preferences'] = prefs
-        saved = _write_profile_unlocked(current)
-    return {'profile': saved, 'cockpit': research_cockpit_status(saved)}
+        if clean_action not in {'activate_task', 'clear_active_task', 'set_task_preference'}:
+            if row is not None:
+                row['updatedAt'] = now.isoformat(timespec='seconds')
+                row['provenance'] = 'explicit_user'
+                overrides[item_id] = row
+            prefs['overrides'] = dict(list(overrides.items())[-100:])
+            current['data']['research_cockpit_preferences'] = prefs
+            saved = _write_profile_unlocked(current)
+    return {'profile': saved, 'receipt': receipt,
+            'cockpit': research_cockpit_status(
+                saved, current=now, diagnostics=diagnostics)}
+
+
+def mutate_research_cockpit_nudge(action, payload=None):
+    """Atomically open, acknowledge or snooze one exact material nudge.
+
+    These receipts only control whether the same nudge may surface again. They never
+    resolve, edit or execute the underlying research task.
+    """
+    body = payload if isinstance(payload, dict) else {}
+    clean_action = str(action or '').strip()
+    if clean_action not in {'open_nudge', 'acknowledge_nudge', 'snooze_nudge'}:
+        raise ValueError('不支持的鲸小财提示操作')
+    fingerprint = str(body.get('fingerprint') or '').strip()[:64]
+    request_id = str(body.get('clientRequestId') or '').strip()[:100]
+    if not fingerprint or not request_id:
+        raise ValueError('提示指纹与请求标识不能为空')
+    now = now_bj()
+    requested_action = ({'open_nudge': 'open', 'acknowledge_nudge': 'acknowledge',
+                         'snooze_nudge': 'snooze'})[clean_action]
+    resume_preset = None
+    normalized_resume_at = None
+    parsed_custom_until = None
+    if requested_action == 'snooze':
+        resume_preset = str(body.get('resumePreset') or 'tomorrow_0900')
+        if resume_preset not in {'one_hour', 'tomorrow_0900', 'custom'}:
+            raise ValueError('不支持的继续时间')
+        if resume_preset == 'custom':
+            try:
+                parsed_custom_until = datetime.fromisoformat(
+                    str(body.get('resumeAt') or '').replace('Z', '+00:00'))
+                if parsed_custom_until.tzinfo is None:
+                    parsed_custom_until = parsed_custom_until.replace(tzinfo=BJC)
+                parsed_custom_until = parsed_custom_until.astimezone(BJC)
+            except Exception as exc:
+                raise ValueError('请选择有效的继续时间') from exc
+            if (parsed_custom_until < now + timedelta(minutes=10)
+                    or parsed_custom_until > now + timedelta(days=30)):
+                raise ValueError('继续时间需在 10 分钟至 30 天之间')
+            normalized_resume_at = parsed_custom_until.isoformat(timespec='seconds')
+    request_signature = _chat_hash({
+        'action': clean_action, 'fingerprint': fingerprint,
+        'resumePreset': resume_preset, 'resumeAt': normalized_resume_at,
+    })
+    diagnostics = build_product_diagnostics(record=False)
+    with _profile_lock:
+        current = _read_profile_unlocked()
+        receipts = [row for row in (current['data'].get('research_cockpit_nudge_receipts') or [])
+                    if isinstance(row, dict)]
+        replay = next((row for row in receipts if row.get('clientRequestId') == request_id), None)
+        if replay:
+            legacy_match = (replay.get('fingerprint') == fingerprint
+                            and replay.get('action') == requested_action)
+            if ((replay.get('requestSignature') and
+                 replay.get('requestSignature') != request_signature)
+                    or (not replay.get('requestSignature') and not legacy_match)):
+                raise ValueError('这个请求标识已经用于另一项提示操作')
+            saved = current
+            receipt = replay
+        else:
+            live = research_cockpit_status(current, current=now, diagnostics=diagnostics)
+            live_item = next((row for row in (live.get('items') or [])
+                              if row.get('nudgeFingerprint') == fingerprint
+                              and _cockpit_nudge_eligible(row)), None)
+            if not live_item:
+                raise ValueError('这条提示的事实已经变化，请刷新后再处理')
+            acknowledged = next((row for row in reversed(receipts)
+                                 if row.get('fingerprint') == fingerprint
+                                 and row.get('action') == 'acknowledge'), None)
+            if acknowledged:
+                raise ValueError('这项提示已确认，原研究任务仍保留')
+            else:
+                action_name = requested_action
+                snoozed_until = None
+                if action_name == 'snooze':
+                    preset = resume_preset
+                    if preset == 'one_hour':
+                        until = now + timedelta(hours=1)
+                    elif preset == 'tomorrow_0900':
+                        until = (now + timedelta(days=1)).replace(
+                            hour=9, minute=0, second=0, microsecond=0)
+                    else:
+                        until = parsed_custom_until
+                    snoozed_until = until.isoformat(timespec='seconds')
+                before = int(current.get('revision') or 0)
+                receipt = {
+                    'id': 'nudge-' + _chat_hash({'requestId': request_id})[:24],
+                    'clientRequestId': request_id, 'fingerprint': fingerprint,
+                    'itemId': live_item.get('taskKey'), 'action': action_name,
+                    'requestSignature': request_signature,
+                    'actedAt': now.isoformat(timespec='seconds'),
+                    'snoozedUntil': snoozed_until,
+                    'resumePreset': str(body.get('resumePreset') or 'tomorrow_0900')
+                                    if action_name == 'snooze' else None,
+                    'surface': str(body.get('surface') or 'web')[:40],
+                    'profileRevisionBefore': before, 'profileRevisionAfter': before + 1,
+                    'contract': {'sourceTaskChanged': False, 'taskCompleted': False,
+                                 'aiCalled': False, 'tradingAllowed': False},
+                }
+                live_fingerprints = {str(row.get('nudgeFingerprint') or '')
+                                     for row in (live.get('items') or [])
+                                     if row.get('nudgeFingerprint')}
+                current['data']['research_cockpit_nudge_receipts'] = _compact_nudge_receipts(
+                    receipts + [receipt], live_fingerprints, current=now)
+                saved = _write_profile_unlocked(current)
+    return {
+        'profileRevision': int(saved.get('revision') or 0), 'receipt': receipt,
+        'cockpit': research_cockpit_status(saved, current=now, diagnostics=diagnostics),
+    }
 
 
 def refresh_hypothesis_evidence(item_id=None, current=None, quote_loader=None,
@@ -7433,17 +10591,31 @@ def build_device_state(config=None, demo='', delivery_item=None):
     if isinstance(delivery_item, dict) and delivery_item.get('id'):
         detail = str(delivery_item.get('detail') or '')
         code_match = re.search(r'(?<!\d)(\d{6})(?!\d)', detail)
-        alert = {
-            'attention': True,
-            'kind': str(delivery_item.get('kind') or 'system')[:16],
-            'code': code_match.group(1) if code_match else code,
-            'name': name,
-            'dir': 'up',
-            'price': quote.get('price'),
-            'triggered_at': int(delivery_item.get('createdAt') or time.time() * 1000),
-        }
+        if delivery_item.get('kind') == 'digest':
+            short_id = hashlib.sha256(str(delivery_item.get('id')).encode('utf-8')).hexdigest()[:4].upper()
+            alert = {
+                'attention': True, 'digest': True, 'kind': 'digest',
+                'priority': str(delivery_item.get('priority') or 'medium')[:12],
+                'member_count': int(delivery_item.get('memberCount') or 0),
+                'category_counts': dict(delivery_item.get('categoryCounts') or {}),
+                'digest_code': 'DP-' + short_id,
+                'triggered_at': int(delivery_item.get('windowEnd') or time.time() * 1000),
+            }
+        else:
+            alert = {
+                'attention': True,
+                'kind': str(delivery_item.get('kind') or 'system')[:16],
+                'code': code_match.group(1) if code_match else code,
+                'name': name,
+                'dir': 'up',
+                'price': quote.get('price'),
+                'triggered_at': int(delivery_item.get('createdAt') or time.time() * 1000),
+            }
     flags = [str(row.get('text') or '') for row in (engine.get('flags') or []) if row.get('text')]
     tdx = emotion.get('tdx_local') or {}
+    qmt_signal = qmt_signal_api.read() if qmt_signal_api else {
+        'status': 'unavailable', 'readOnly': True, 'ordersEnabled': False,
+    }
     watch = []
     if (preview_mode or cfg.get('mode')) == 'watch':
         candidates = list(profile.get('watchlist') or [])
@@ -7570,6 +10742,7 @@ def build_device_state(config=None, demo='', delivery_item=None):
             'open': quote.get('open'), 'high': quote.get('high'), 'low': quote.get('low'),
             'kline': (kline.get('rows') or [])[-60:],
         },
+        'qmt_signal': qmt_signal,
         'indices': [
             {'code': row.get('code'), 'name': row.get('name'),
              'price': row.get('price'), 'pct': row.get('pct')}
@@ -7589,6 +10762,9 @@ def build_device_state(config=None, demo='', delivery_item=None):
         'quality': {
             'tdx_status': tdx.get('status') or 'unavailable',
             'tdx_read_only': True,
+            'qmt_status': qmt_signal.get('status') or 'unavailable',
+            'qmt_read_only': True,
+            'qmt_order_access': False,
             'missing': (engine.get('missing') or [])[:8],
             'stale': not bool(emotion.get('date')),
         },
@@ -7725,6 +10901,21 @@ def render_epaper_frame(state):
 
     if mode == 'alert' and alert:
         _epd_rect(frame, 18, 70, 764, 380, fill=False)
+        if alert.get('digest'):
+            important = alert.get('priority') == 'high'
+            _epd_text(frame, 48, 92, 'IMPORTANT DIGEST' if important else 'MARKET DIGEST', 4)
+            _epd_text(frame, 50, 156, str(alert.get('member_count') or 0), 9)
+            _epd_text(frame, 220, 190, 'UPDATES', 4)
+            labels = {'phase': 'PHASE', 'move': 'MOVE', 'event': 'EVENT',
+                      'research_watch': 'WATCH', 'research_workflow_review': 'RESEARCH',
+                      'hypothesis_review': 'REVIEW', 'routine': 'ROUTINE', 'system': 'SYSTEM'}
+            counts = alert.get('category_counts') or {}
+            for index, (kind, count) in enumerate(sorted(counts.items())[:4]):
+                x = 50 + (index % 2) * 330
+                y = 286 + (index // 2) * 48
+                _epd_text(frame, x, y, labels.get(kind, 'OTHER') + ' ' + str(count), 3)
+            _epd_text(frame, 50, 400, str(alert.get('digest_code') or 'DP----') + '  RESEARCH ONLY', 2)
+            return bytes(frame)
         _epd_text(frame, 48, 92, 'ALERT' + (' DEMO' if alert.get('demo') else ''), 6)
         _epd_text(frame, 50, 180, alert.get('code') or focus.get('code') or '--', 5)
         if alert.get('attention'):
@@ -8017,10 +11208,11 @@ def render_epaper_frame(state):
     _epd_text(frame, panel_x + 18, 216,
               'CONF ' + _epd_float(emotion.get('confidence'), 0) + '%', 2)
     quality = state.get('quality') or {}
+    qmt = state.get('qmt_signal') or {}
     _epd_text(frame, panel_x + 18, 246,
-              'TDX ' + str(quality.get('tdx_status') or '--')[:12], 1)
+              'QMT ' + str(qmt.get('signal') or quality.get('qmt_status') or '--')[:13], 1)
     _epd_text(frame, panel_x + 18, 263,
-              'DATA ' + ('STALE' if quality.get('stale') else 'OK'), 1)
+              'MA5 ' + _epd_float(qmt.get('ma5'), 2) + ' MA20 ' + _epd_float(qmt.get('ma20'), 2), 1)
     _epd_line(frame, panel_x + 14, 282, panel_x + 179, 282)
 
     indices = state.get('indices') or []
@@ -8380,7 +11572,7 @@ def build_product_diagnostics(record=True):
     add('harness', 'DeepSeek Harness', 'ok' if harness_ready else 'warn',
         '对话工作台已连接。' if harness_ready else '未检测到对话工作台。',
         '' if harness_ready else '重新打开深脉桌面 App；仅浏览器模式仍可使用数据页。',
-        'overview')
+        'overview', optional=True)
 
     with _desktop_heartbeat_lock:
         desktop = dict(_desktop_heartbeat)
@@ -8589,7 +11781,7 @@ def build_diagnostics_archive(report=None):
 # ---------------------------------------------------------------- HTTP 服务
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = 'DeepPulse/1.42.8'
+    server_version = f'DeepPulse/{VERSION}'
     protocol_version = 'HTTP/1.1'
 
     # ---- 基础
@@ -8622,6 +11814,12 @@ class Handler(BaseHTTPRequestHandler):
     def send_json(self, obj, code=200):
         body = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
+        # Rejections may happen before reading a POST body (origin, media type,
+        # retired route, size limit). Never parse its remaining bytes as the
+        # next HTTP/1.1 request on this connection.
+        if code >= 400:
+            self.close_connection = True
+            self.send_header('Connection', 'close')
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
         self.send_header('Cache-Control', 'no-store')
@@ -8710,10 +11908,19 @@ class Handler(BaseHTTPRequestHandler):
                           'profile_attention': 1,
                           'attention_learning': 1,
                           'attention_triage': 1,
+                          'attention_legacy_quarantine': 1,
                           'attention_center_only_boundary': 1,
                            'chat_answer_freshness': 1,
                            'chat_action_plan': 1,
                            'chat_action_receipts': 1,
+                           'chat_action_reconciliation': 1,
+                           'price_alert_action_plan': 1,
+                           'service_object_action_plan': 1,
+                           'whale_service_desk': 1,
+                           'price_alert_authoritative_store': 1,
+                           'price_alert_server_check': 1,
+                           'attention_digest_navigation': 1,
+                           'whale_research_intent_preview': 1,
                           'background_monitor': 1,
                           'market_routine': 1,
                           'routine_trial': 1,
@@ -8734,6 +11941,7 @@ class Handler(BaseHTTPRequestHandler):
                           'hypothesis_evidence_candidates': 1,
                           'hypothesis_market_control': 1,
                           'unified_delivery': 1,
+                          'delivery_digest_envelope': 1,
                           'desktop_system_notifications': 1,
                           'epaper_delivery_receipts': 1,
                           'notification_deep_links': 1,
@@ -8745,7 +11953,12 @@ class Handler(BaseHTTPRequestHandler):
                           'diagnostic_history': 1,
                           'diagnostic_issue_template': 1,
                           'service_plan_preview': 1,
-                          'service_plan_confirm': 1,
+                          'service_plan_action': 1,
+                          'whale_primary_task': 1,
+                          'whale_attention_open_receipt': 1,
+                          'whale_routine_control': 1,
+                          'whale_service_inventory': 1,
+                          'authorization_commit_revalidation': 1,
                           'routine_timeline': 1,
                           'routine_skip_pause': 1,
                           'routine_effectiveness': 1,
@@ -8754,6 +11967,11 @@ class Handler(BaseHTTPRequestHandler):
                           'research_cockpit': 1,
                           'research_priority_controls': 1,
                           'research_cockpit_context': 1,
+                          'research_cockpit_nudge_receipts': 1,
+                          'research_cockpit_continuity': 1,
+                          'research_result_return': 1,
+                          'whale_research_result_context': 1,
+                          'whale_research_followup_watch': 1,
                            'research_memory': 1,
                            'research_memory_controls': 1,
                            'research_memory_context': 1,
@@ -8792,6 +12010,9 @@ class Handler(BaseHTTPRequestHandler):
                            'research_handoff': 1,
                            'research_search_handoff': 1,
                            'research_journey': 1,
+                           'qmt_signal_bridge': 1,
+                           'product_shell_v2': 1,
+                           'whale_controller': 1,
                            'epaper_gateway': 1,
                            'epaper_research_workflow': 1,
                           'epaper_frame': '800x480-1bpp',
@@ -8812,6 +12033,13 @@ class Handler(BaseHTTPRequestHandler):
             probe = qs.get('probe', '1') != '0'
             fresh = qs.get('fresh') == '1'
             self.send_json({'ok': True, 'data': tdx_status(probe=probe, fresh=fresh)})
+        elif path == '/api/qmt-signal/status':
+            self.send_json({'ok': True, 'data': (
+                qmt_signal_api.environment_status() if qmt_signal_api else {
+                    'status': 'unavailable', 'read_only': True,
+                    'account_access': False, 'order_access': False,
+                    'error': 'qmt signal adapter unavailable',
+                })})
         elif path == '/api/akshare/status':
             self.send_json({'ok': True, 'data': akshare_status(probe=qs.get('probe', '1') != '0')})
         elif path == '/api/akshare/research-config':
@@ -8872,6 +12100,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({'ok': True, 'data': attention_delivery_status()})
         elif path == '/api/monitor/status':
             self.send_json({'ok': True, 'data': background_monitor_status()})
+        elif path == '/api/service-inventory':
+            self.send_json({'ok': True, 'data': service_inventory_status()})
+        elif path == '/api/whale/service-desk':
+            self.send_json({'ok': True, 'data': whale_service_desk_status()})
         elif path == '/api/observation-rules':
             self.send_json({'ok': True, 'data': observation_rules_status()})
         elif path == '/api/routine/status':
@@ -9001,10 +12233,13 @@ class Handler(BaseHTTPRequestHandler):
             if not q:
                 self.send_json({'ok': True, 'data': []})
                 return
-            stocks = cached('all_stocks', 2 * 3600, em_all_stocks)
-            ql = q.lower()
-            hits = [s for s in stocks if ql in s['name'].lower() or ql in s['code']][:15]
-            self.send_json({'ok': True, 'data': hits})
+            try:
+                self.send_json({'ok': True, 'data': cached(
+                    'stock_search_' + hashlib.sha256(q.encode('utf-8')).hexdigest(),
+                    30, lambda: search_stocks(q))})
+            except UpstreamError:
+                self.send_json({'ok': False,
+                                'error': '股票检索暂不可用，请稍后重试'}, 503)
         elif path.startswith('/api/'):
             self.send_json({'ok': False, 'error': 'unknown api'}, 404)
         else:
@@ -9020,13 +12255,40 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         try:
             u = urllib.parse.urlparse(self.path)
-            if u.path == '/api/emotion/record':
+            if u.path == '/api/chan/explain':
+                self.send_json({'ok': False, 'error': '结构解释已迁移至 Harness，请刷新工作台；没有调用独立模型接口'}, 410)
+            elif u.path in ('/api/chan/prepare', '/api/chan/complete'):
+                if self.headers.get('Origin') and not self.allowed_origin():
+                    self.send_json({'ok': False, 'error': '不允许从此来源调用结构解释'}, 403)
+                    return
+                if self.headers.get('Content-Type', '').split(';')[0].strip().lower() != 'application/json':
+                    self.send_json({'ok': False, 'error': '仅接受 JSON 快照'}, 415)
+                    return
+                body = self.read_json_body(1024 * 1024)
+                data = (chan_explanation.prepare_harness_explanation(body) if u.path.endswith('/prepare')
+                        else chan_explanation.complete_harness_explanation(body))
+                if u.path.endswith('/complete'):
+                    data['generatedAt'] = now_bj().isoformat(timespec='seconds')
+                self.send_json({'ok': True, 'data': data})
+            elif u.path == '/api/chan/frame':
+                if chan_engine_api is None:
+                    self.send_json({'ok': False, 'error': '缠论引擎未安装，请同步更新数据服务'}, 503)
+                else:
+                    body = self.read_json_body(1024 * 1024)
+                    try:
+                        data = chan_engine_api.calculate_frame(body)
+                        self.send_json({'ok': True, 'data': data})
+                    except chan_engine_api.ChanEngineError as e:
+                        self.send_json({'ok': False, 'error': str(e)}, 503)
+            elif u.path == '/api/emotion/record':
                 self.send_json({'ok': True, 'data': assemble_emotion(True)})
             elif u.path == '/api/chat':
                 body = self.read_json_body()
                 messages = body.get('messages') or []
+                research_context = (_research_result_context(body.get('contextRef'))
+                                    if body.get('contextRef') else None)
                 try:
-                    llm = chat_llm(messages)
+                    llm = chat_llm(messages, research_context)
                 except Exception as e:
                     log('chat llm fail: %s' % e)
                     llm = {'mode': 'llm_error', 'reply': '', 'actions': []}
@@ -9035,16 +12297,28 @@ class Handler(BaseHTTPRequestHandler):
                     llm['actions'] = preview['safeActions']
                     llm['actionPlans'] = preview['actionPlans']
                     llm['rejectedActions'] = preview['rejectedActions']
+                    if research_context:
+                        llm['contextReceipt'] = {
+                            key: research_context.get(key) for key in (
+                                'taskKey', 'workflowId', 'runId', 'resultFingerprint', 'dataAsOf')
+                        }
                     self.send_json({'ok': True, 'data': llm})
                 else:
                     # 未配置云端大脑 → 客户端使用本地智脑（内置金融意图引擎）
-                    self.send_json({'ok': True, 'data': {'mode': 'local'}})
+                    self.send_json({'ok': True, 'data': {
+                        'mode': 'local',
+                        'contextReceipt': ({key: research_context.get(key) for key in (
+                            'taskKey', 'workflowId', 'runId', 'resultFingerprint', 'dataAsOf')}
+                                           if research_context else None),
+                    }})
             elif u.path == '/api/chat/actions':
                 body = self.read_json_body(32768)
                 mutation = str(body.get('action') or 'preview').strip().lower()
                 if mutation == 'preview':
                     result = preview_chat_actions(body.get('actions') or [],
                                                   body.get('source') or 'local')
+                elif mutation == 'status':
+                    result = chat_action_status(body.get('planIds') or [])
                 else:
                     result = mutate_chat_action_plan(mutation, body.get('planId'))
                 self.send_json({'ok': True, 'data': result})
@@ -9079,8 +12353,15 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({'ok': True, 'data': {'weights': saved}})
             elif u.path == '/api/profile':
                 body = self.read_json_body()
-                saved = save_profile(body.get('data') or {})
+                patch = body.get('data') or {}
+                saved = save_profile_from_client(patch)
                 self.send_json({'ok': True, 'data': saved})
+            elif u.path == '/api/price-alerts/migrate':
+                body = self.read_json_body(512 * 1024)
+                self.send_json({'ok': True, 'data': migrate_price_alerts(body.get('alerts') or [])})
+            elif u.path == '/api/price-alerts/check':
+                body = self.read_json_body(4096)
+                self.send_json({'ok': True, 'data': check_price_alert(body.get('alertId'))})
             elif u.path == '/api/akshare/research-config':
                 body = self.read_json_body(8192)
                 self.send_json({'ok': True, 'data': save_akshare_research_preferences(
@@ -9175,7 +12456,9 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_json_body(8192)
                 self.send_json({'ok': True, 'data': confirm_routine_trial(
                     body.get('trialId'), body.get('expectedRevision'),
-                    confirmed=body.get('confirmed') is True)})
+                    confirmed=body.get('confirmed') is True,
+                    parent_plan_id=body.get('parentPlanId'),
+                    client_request_id=body.get('clientRequestId'))})
             elif u.path == '/api/service-plan/preview':
                 body = self.read_json_body(8192)
                 self.send_json({'ok': True, 'data': parse_service_intent(body.get('text'))})
@@ -9214,8 +12497,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({'ok': True, 'data': result})
             elif u.path == '/api/research-cockpit':
                 body = self.read_json_body(8192)
-                self.send_json({'ok': True, 'data': mutate_research_cockpit(
-                    body.get('action'), body)})
+                action = body.get('action')
+                result = (mutate_research_cockpit_nudge(action, body)
+                          if action in {'open_nudge', 'acknowledge_nudge', 'snooze_nudge'}
+                          else mutate_research_cockpit(action, body))
+                self.send_json({'ok': True, 'data': result})
             elif u.path == '/api/research-memory':
                 body = self.read_json_body(16384)
                 self.send_json({'ok': True, 'data': mutate_research_memory(
@@ -9224,6 +12510,10 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.read_json_body(32768)
                 self.send_json({'ok': True, 'data': mutate_research_workflow(
                     body.get('action'), body)})
+            elif u.path == '/api/research-intent/preview':
+                body = self.read_json_body(4096)
+                self.send_json({'ok': True, 'data': preview_research_request(
+                    str(body.get('text') or ''))})
             elif u.path == '/api/research-suggestions':
                 body = self.read_json_body(16384)
                 self.send_json({'ok': True, 'data': mutate_research_suggestion(

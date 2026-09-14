@@ -1,12 +1,12 @@
 /* 深脉 DeepPulse — 总览页 */
 
-import { api } from '../api.js?v=1.42.8';
-import { state, bus, syncProfile } from '../store.js?v=1.42.3';
-import { loadJournal, loadWatch, loadAlerts, isBriefRead, setBriefRead } from '../store.js?v=1.42.3';
-import { gaugeChart, breadthChart, flowChart, sparkChart, hbarChart } from '../charts.js?v=1.42.3';
-import { fmtPct, fmtPrice, fmtBig, pctClass, esc, UP, DOWN, FLAT, PHASE_COLORS, fmtSeal, tradingState, toast } from '../util.js?v=1.42.3';
-import { buildProactiveBrief } from '../proactive.js?v=1.42.3';
-import { buildServiceCenterStatus } from '../service-center.js?v=1.42.3';
+import { api } from '../api.js?v=2.5.14';
+import { state, bus, syncProfile, refreshServiceDesk } from '../store.js?v=2.5.14';
+import { loadJournal, loadWatch, loadAlerts } from '../store.js?v=2.5.14';
+import { gaugeChart, breadthChart, flowChart, sparkChart, hbarChart } from '../charts.js?v=2.5.14';
+import { fmtPct, fmtPrice, fmtBig, pctClass, esc, UP, DOWN, FLAT, PHASE_COLORS, fmtSeal, tradingState, toast } from '../util.js?v=2.5.14';
+import { buildProactiveBrief } from '../proactive.js?v=2.5.14';
+import { buildServiceCenterStatus } from '../service-center.js?v=2.5.14';
 
 let built = false;
 let sparksAt = 0;
@@ -20,6 +20,9 @@ let observationDraft = null;
 let observationPreview = null;
 let aiServiceStatus = null;
 let aiServicePlan = null;
+let serviceInventoryStatus = null;
+let serviceInventoryRefreshTimer = null;
+let serviceInventoryGeneration = 0;
 
 const INDEX_CODES = [
   { code: '000001', name: '上证指数' },
@@ -33,59 +36,72 @@ export function init(container) {
   if (built) return;
   built = true;
   container.innerHTML = `
-    <section class="card proactive-card" id="ov-proactive" aria-labelledby="ov-proactive-title">
+    <section class="card proactive-card whale-desk" id="ov-proactive" aria-labelledby="ov-proactive-title">
       <div class="proactive-head">
         <div>
-          <div class="proactive-kicker"><span class="proactive-pulse" aria-hidden="true"></span><span id="ov-proactive-period">主动简报</span><span class="proactive-status" id="ov-proactive-status">正在汇总</span></div>
-          <h2 id="ov-proactive-title">正在读取市场、风险和你的关注项…</h2>
+          <div class="proactive-kicker"><span class="proactive-pulse" aria-hidden="true"></span><span>鲸小财 · 今日服务台</span><span class="proactive-status" id="ov-proactive-status">正在汇总</span></div>
+          <h2 id="ov-proactive-title">今天，鲸小财正在为你做这些</h2>
         </div>
-        <div class="proactive-head-actions">
-          <button class="btn sm" id="ov-proactive-refresh" title="刷新市场数据并重新生成简报">刷新全部数据</button>
-          <button class="btn sm ghost" id="ov-proactive-toggle" aria-expanded="true">收起</button>
-        </div>
+        <span class="whale-desk-asof" id="ov-whale-asof">正在核对本机状态</span>
       </div>
       <div class="proactive-body" id="ov-proactive-body">
-        <p class="proactive-summary" id="ov-proactive-summary">简报不会替你做决定，只把可信事实整理成下一步研究任务。</p>
-        <div class="proactive-facts" id="ov-proactive-facts"></div>
-        <div class="proactive-actions" id="ov-proactive-actions"></div>
-        <button class="btn sm ghost proactive-more" id="ov-proactive-more" hidden></button>
-        <div class="proactive-foot">
-          <div class="proactive-evidence" id="ov-proactive-evidence"></div>
-          <div class="proactive-foot-actions">
-            <button class="btn sm primary" id="ov-ask-harness">让 DeepSeek 核对依据</button>
-            <button class="btn sm" id="ov-proactive-handle">标记已读</button>
-            <button class="btn sm ghost" id="ov-open-assistant">打开深脉助手</button>
-          </div>
+        <div class="whale-desk-grid">
+          <article class="whale-primary" id="ov-whale-primary" data-state="loading" aria-live="polite">
+            <div class="whale-primary-kicker"><span>现在先处理</span><em>正在整理</em></div>
+            <h3>正在核对你的明确关注…</h3>
+            <p>正在读取你的研究、提醒和服务安排。</p>
+          </article>
+          <section class="service-status-strip whale-services" id="ov-service-status" aria-labelledby="ov-service-status-title" data-state="loading">
+            <div class="service-status-main">
+              <span class="service-status-dot" aria-hidden="true"></span>
+              <div class="service-status-copy">
+                <div><b id="ov-service-status-title">正在替你做</b><span class="routine-state" id="ov-service-status-state">正在读取</span></div>
+                <p><span id="ov-service-status-summary">正在汇总已授权服务</span><span aria-hidden="true"> · </span><span id="ov-service-status-next">下一次服务时间待确认</span></p>
+              </div>
+            </div>
+            <div class="service-status-actions">
+              <span class="service-status-alert" id="ov-service-status-alert" hidden></span>
+              <button class="btn sm" id="ov-service-manage" aria-haspopup="dialog" aria-controls="ov-service-dialog">查看全部主动服务</button>
+            </div>
+          </section>
         </div>
+        <form class="whale-command" id="ov-whale-command">
+          <label for="ov-whale-command-input"><b>告诉鲸小财你想完成什么</b><span>查询可直接回答；写入、持续访问和外部调用都会先让你确认</span></label>
+          <div><input id="ov-whale-command-input" maxlength="180" autocomplete="off" placeholder="例如：我现在该先看什么？"><button class="btn primary" type="submit">交给鲸小财</button></div>
+          <div class="whale-command-chips" aria-label="快捷问题">
+            <button type="button" data-whale-prompt="今天先看什么">今天先看什么</button>
+            <button type="button" data-whale-prompt="我开了哪些主动服务">我开了哪些服务</button>
+            <button type="button" data-whale-prompt="暂停主动日程到明早">日程暂停到明早</button>
+          </div>
+        </form>
+        <details class="whale-market-brief" id="ov-market-brief">
+          <summary><span><b>今日市场事实</b><small id="ov-proactive-summary">正在整理市场背景</small></span><span>查看依据</span></summary>
+          <div class="whale-market-brief-body">
+            <div class="proactive-facts" id="ov-proactive-facts"></div>
+            <div class="proactive-evidence" id="ov-proactive-evidence"></div>
+            <button class="btn sm ghost" id="ov-open-assistant" type="button">问鲸小财这意味着什么</button>
+          </div>
+        </details>
+        <p class="whale-desk-boundary">深脉只整理你明确留下的关注与授权；查看不等于完成，也不会执行交易。</p>
       </div>
     </section>
 
     <section class="card research-cockpit-card" id="ov-research-cockpit" aria-labelledby="ov-cockpit-title">
-      <div class="research-cockpit-head">
-        <div>
-          <div class="proactive-kicker">个人研究驾驶舱 <span class="tag">优先级可解释、可调整</span></div>
-          <h2 id="ov-cockpit-title">今天先研究什么？</h2>
-          <p id="ov-cockpit-summary">正在汇总你的自选、假设、提醒与数据健康…</p>
+      <details id="ov-cockpit-details">
+        <summary><span><b id="ov-cockpit-title">完整研究队列</b><small id="ov-cockpit-summary">正在汇总你的研究任务…</small></span><span class="today-details-action">展开查看</span></summary>
+        <div class="research-cockpit-details-body">
+          <div class="research-cockpit-head">
+            <div><div class="proactive-kicker">你的明确关注与研究记录</div><p>这里保留完整排序依据；首页只突出一项。</p></div>
+            <button class="btn sm ghost" id="ov-cockpit-refresh">重新整理</button>
+          </div>
+          <details class="research-map-details">
+            <summary>查看任务构成</summary>
+            <div class="research-map" id="ov-cockpit-map"></div>
+          </details>
+          <div class="research-focus-list" id="ov-cockpit-focus"><div class="empty compact">正在生成研究队列</div></div>
+          <p class="research-cockpit-boundary" id="ov-cockpit-boundary">只整理明确记录，不推断未记录目标，不执行交易。</p>
         </div>
-        <button class="btn sm ghost" id="ov-cockpit-refresh">刷新研究地图</button>
-      </div>
-      <div class="research-map" id="ov-cockpit-map"></div>
-      <div class="research-focus-list" id="ov-cockpit-focus"><div class="empty compact">正在生成研究队列</div></div>
-      <p class="research-cockpit-boundary" id="ov-cockpit-boundary">只整理明确记录，不推断未记录目标，不执行交易。</p>
-    </section>
-
-    <section class="card service-status-strip" id="ov-service-status" aria-labelledby="ov-service-status-title" data-state="loading">
-      <div class="service-status-main">
-        <span class="service-status-dot" aria-hidden="true"></span>
-        <div class="service-status-copy">
-          <div><b id="ov-service-status-title">主动服务</b><span class="routine-state" id="ov-service-status-state">正在读取</span></div>
-          <p><span id="ov-service-status-summary">正在汇总已授权服务</span><span aria-hidden="true"> · </span><span id="ov-service-status-next">下一次服务时间待确认</span></p>
-        </div>
-      </div>
-      <div class="service-status-actions">
-        <span class="service-status-alert" id="ov-service-status-alert" hidden></span>
-        <button class="btn sm" id="ov-service-manage" aria-haspopup="dialog" aria-controls="ov-service-dialog">管理主动服务</button>
-      </div>
+      </details>
     </section>
 
     <dialog class="service-center-dialog" id="ov-service-dialog" aria-labelledby="ov-service-dialog-title">
@@ -216,7 +232,10 @@ export function init(container) {
       </div>
     </dialog>
 
-    <div class="grid idx-grid" id="ov-indices" style="margin-top:14px"></div>
+    <details class="today-details" id="ov-market-details">
+      <summary><span><b>市场快照与详细依据</b><small>指数、市场宽度、资金、榜单与板块</small></span><span class="today-details-action">展开查看</span></summary>
+      <div class="today-details-body">
+    <div class="grid idx-grid" id="ov-indices"></div>
 
     <div class="grid g12" style="margin-top:14px">
       <div class="card span-4">
@@ -297,20 +316,27 @@ export function init(container) {
         </div>
       </div>
     </div>
+      </div>
+    </details>
   `;
+
+  container.querySelector('#ov-market-details').addEventListener('toggle', e => {
+    e.currentTarget.querySelector('.today-details-action').textContent = e.currentTarget.open ? '收起' : '展开查看';
+    if (e.currentTarget.open) requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  });
 
   // 指数卡点击 → 行情页
   container.querySelector('#ov-indices').addEventListener('click', e => {
     const card = e.target.closest('.idx-card');
     if (card) {
-      document.querySelector('.nav-item[data-page="market"]')?.click();
+      document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'market' } }));
       document.dispatchEvent(new CustomEvent('open-quote', { detail: { code: card.dataset.code, name: card.dataset.name } }));
     }
   });
   container.querySelector('#ov-rank').addEventListener('click', e => {
     const tr = e.target.closest('tr');
     if (tr && tr.dataset.code) {
-      document.querySelector('.nav-item[data-page="market"]')?.click();
+      document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'market' } }));
       document.dispatchEvent(new CustomEvent('open-quote', { detail: { code: tr.dataset.code, name: tr.dataset.name } }));
     }
   });
@@ -330,42 +356,28 @@ export function init(container) {
     renderSectors(container);
   });
 
-  container.querySelector('#ov-ask-harness').addEventListener('click', () => {
-    const brief = currentBrief || buildProactiveBrief({
-      emotion: state.emotion, indices: state.indices, watchlist: loadWatch(), alerts: loadAlerts(),
-      journal: loadJournal(), marketState: tradingState().state, asOf: state.lastUpdate,
-    });
-    document.dispatchEvent(new CustomEvent('ask-proactive-brief', { detail: { brief } }));
-  });
   container.querySelector('#ov-open-assistant').addEventListener('click', () => {
-    document.dispatchEvent(new CustomEvent('open-assistant'));
+    document.dispatchEvent(new CustomEvent('whale-command', {
+      detail: { text: '结合今天的市场事实，这对我的明确关注意味着什么？' },
+    }));
   });
-  container.querySelector('#ov-proactive-refresh').addEventListener('click', () => {
-    document.dispatchEvent(new CustomEvent('refresh-all'));
+  const sendWhaleCommand = text => document.dispatchEvent(new CustomEvent('whale-command', { detail: { text } }));
+  container.querySelector('#ov-whale-command').addEventListener('submit', event => {
+    event.preventDefault();
+    const input = container.querySelector('#ov-whale-command-input');
+    const text = input.value.trim();
+    if (!text) return input.focus();
+    input.value = '';
+    sendWhaleCommand(text);
   });
-  container.querySelector('#ov-proactive-handle').addEventListener('click', () => {
-    if (currentBrief) setBriefRead(currentBrief, !isBriefRead(currentBrief.id));
+  container.querySelector('.whale-command-chips').addEventListener('click', event => {
+    const button = event.target.closest('[data-whale-prompt]');
+    if (button) sendWhaleCommand(button.dataset.whalePrompt || '');
   });
-  container.querySelector('#ov-proactive-more').addEventListener('click', () => {
-    const card = container.querySelector('#ov-proactive');
-    const expanded = card.classList.toggle('mobile-expanded');
-    const count = Math.max(0, (currentBrief && currentBrief.actions.length || 0) - 1);
-    container.querySelector('#ov-proactive-more').textContent = expanded ? '收起次要任务' : `查看另外 ${count} 项`;
-  });
-  const toggle = container.querySelector('#ov-proactive-toggle');
-  const proactive = container.querySelector('#ov-proactive');
-  const setCollapsed = collapsed => {
-    proactive.classList.toggle('collapsed', collapsed);
-    toggle.setAttribute('aria-expanded', String(!collapsed));
-    toggle.textContent = collapsed ? '展开' : '收起';
-    localStorage.setItem('dp_proactive_collapsed_v1', collapsed ? '1' : '0');
-  };
-  setCollapsed(localStorage.getItem('dp_proactive_collapsed_v1') === '1');
-  toggle.addEventListener('click', () => setCollapsed(!proactive.classList.contains('collapsed')));
-  container.querySelector('#ov-proactive-actions').addEventListener('click', e => {
-    const button = e.target.closest('[data-brief-page]');
-    if (!button) return;
-    document.querySelector(`.nav-item[data-page="${button.dataset.briefPage}"]`)?.click();
+  container.querySelector('#ov-whale-primary').addEventListener('click', event => {
+    const button = event.target.closest('[data-whale-task-open]');
+    const task = state.serviceDesk?.primaryTask;
+    if (button && task) document.dispatchEvent(new CustomEvent('whale-task-open', { detail: { task } }));
   });
   const rerenderBrief = () => renderProactiveBrief(container, { emotion: state.emotion, indices: state.indices });
   bus.addEventListener('watch', rerenderBrief);
@@ -384,10 +396,21 @@ export function init(container) {
     state.cockpit = e.detail;
     renderResearchCockpit(container, e.detail);
   });
+  bus.addEventListener('whale-service-desk', e => {
+    state.serviceDesk = e.detail;
+    renderWhaleServiceDesk(container, e.detail);
+  });
   bus.addEventListener('attention', () => refreshResearchCockpit(container));
+  bus.addEventListener('profile-sync', event => {
+    if (event.detail?.ok) scheduleServiceInventoryRefresh(container);
+  });
+  bus.addEventListener('research-workflows', () => scheduleServiceInventoryRefresh(container));
+  document.addEventListener('profile-synced', () => scheduleServiceInventoryRefresh(container));
 
   const serviceDialog = container.querySelector('#ov-service-dialog');
-  const openServiceCenter = () => {
+  let serviceReturnFocus = null;
+  const openServiceCenter = returnFocus => {
+    serviceReturnFocus = returnFocus?.isConnected ? returnFocus : null;
     if (typeof serviceDialog.showModal === 'function') serviceDialog.showModal();
     else serviceDialog.setAttribute('open', '');
     container.querySelector('#ov-service-close')?.focus();
@@ -395,10 +418,18 @@ export function init(container) {
   const closeServiceCenter = () => {
     if (typeof serviceDialog.close === 'function') serviceDialog.close();
     else serviceDialog.removeAttribute('open');
-    container.querySelector('#ov-service-manage')?.focus();
+    if (serviceReturnFocus) {
+      document.dispatchEvent(new CustomEvent('whale-focus-return', {
+        detail: { target: serviceReturnFocus },
+      }));
+      serviceReturnFocus = null;
+    } else {
+      container.querySelector('#ov-service-manage')?.focus();
+    }
   };
-  container.querySelector('#ov-service-manage').addEventListener('click', openServiceCenter);
+  container.querySelector('#ov-service-manage').addEventListener('click', () => openServiceCenter());
   container.querySelector('#ov-service-close').addEventListener('click', closeServiceCenter);
+  document.addEventListener('service-center-open', e => openServiceCenter(e.detail?.returnFocus));
   document.addEventListener('service-recommendation-open', async e => {
     openServiceCenter();
     await refreshRoutineEffectiveness(container);
@@ -480,13 +511,54 @@ export function init(container) {
     } catch (error) { confirm.disabled = false; toast(error.message || 'AI 主动服务调整未生效', 'err'); }
   });
 
-  const runRoutineTrial = async (kind, trigger) => {
+  const previewServiceIntent = async (text, { focus = false } = {}) => {
+    const cleanText = String(text || '').trim().slice(0, 300);
+    if (!cleanText) throw new Error('先用一句话描述你希望深脉怎么服务');
+    const preview = await api.previewChatActions([
+      { type: 'service_configure', text: cleanText },
+    ], 'service-center');
+    servicePlanDraft = preview.actionPlans?.[0] || null;
+    if (!servicePlanDraft) {
+      throw new Error(preview.rejectedActions?.[0]?.reason || '没有识别出可调整的主动服务设置');
+    }
+    renderServicePlanDraft(container, servicePlanDraft);
+    if (focus) {
+      const target = container.querySelector('#ov-service-draft');
+      target.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+      target.setAttribute('tabindex', '-1');
+      target.focus({ preventScroll: true });
+    }
+    return servicePlanDraft;
+  };
+
+  document.addEventListener('service-plan-handoff', async e => {
+    const planId = String(e.detail?.planId || '').trim().slice(0, 120);
+    if (!planId) return;
+    openServiceCenter();
+    try {
+      const status = await api.chatActionStatus([planId]);
+      servicePlanDraft = status.plans?.[0] || null;
+      if (!servicePlanDraft) throw new Error('原服务行动单已归档，请重新提出安排');
+      container.querySelector('#ov-service-intent').value = servicePlanDraft.action?.text || '';
+      renderServicePlanDraft(container, servicePlanDraft);
+      const target = container.querySelector('#ov-service-draft');
+      target.scrollIntoView({ behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth', block: 'center' });
+      target.setAttribute('tabindex', '-1');
+      target.focus({ preventScroll: true });
+      e.detail?.acknowledge?.(true);
+    } catch (error) {
+      toast(error.message || '未能承接这条服务安排', 'err');
+      e.detail?.acknowledge?.(false);
+    }
+  });
+
+  const runRoutineTrial = async (kind, trigger, parentPlanId = null) => {
     if (!kind) return;
     if (trigger) trigger.disabled = true;
     routineTrial = null;
     renderRoutineTrial(container, null, kind);
     try {
-      routineTrial = await api.previewRoutineTrial(kind);
+      routineTrial = { ...(await api.previewRoutineTrial(kind)), parentPlanId };
       renderRoutineTrial(container, routineTrial);
     } catch (error) {
       renderRoutineTrial(container, null);
@@ -499,7 +571,8 @@ export function init(container) {
   container.querySelector('#ov-routine').addEventListener('click', async e => {
     const trialButton = e.target.closest('[data-routine-trial]');
     if (trialButton) {
-      await runRoutineTrial(trialButton.dataset.routineTrial, trialButton);
+      const parentPlanId = trialButton.closest('#ov-service-draft') ? servicePlanDraft?.id : null;
+      await runRoutineTrial(trialButton.dataset.routineTrial, trialButton, parentPlanId);
       return;
     }
     if (e.target.closest('[data-routine-dismiss]')) {
@@ -525,13 +598,38 @@ export function init(container) {
     if (!confirm || !routineTrial) return;
     confirm.disabled = true;
     try {
-      const result = await api.confirmRoutineTrial(routineTrial.trialId, routineTrial.profileRevision);
+      const clientRequestId = routineTrial.confirmRequestId || globalThis.crypto?.randomUUID?.()
+        || `trial-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      routineTrial = { ...routineTrial, confirmRequestId: clientRequestId };
+      const confirmTrial = () => api.confirmRoutineTrial(
+        routineTrial.trialId, routineTrial.profileRevision, routineTrial.parentPlanId, clientRequestId);
+      let result;
+      try { result = await confirmTrial(); }
+      catch { result = await confirmTrial(); }
       state.routine = result.routine;
-      routineTrial = { ...routineTrial, authorizationReceipt: result.authorizationReceipt };
+      routineTrial = { ...routineTrial, authorizationReceipt: {
+        ...(result.authorizationReceipt || {}),
+        nextRunAt: result.routine?.next_service?.at || null,
+      } };
+      if (result.plan || result.routine?.latestServiceAction) {
+        servicePlanDraft = result.routine?.latestServiceAction || {
+          ...result.plan, receipt: result.actionReceipt || null,
+        };
+      }
       await syncProfile();
-      renderRoutine(container, result.routine);
+      renderRoutine(container, state.routine);
       renderRoutineTrial(container, routineTrial);
-      toast(`${routineTrial.routineLabel}已持续开启，仅进入提醒中心`, 'ok');
+      renderServicePlanDraft(container, servicePlanDraft);
+      bus.dispatchEvent(new CustomEvent('market-routine', { detail: state.routine }));
+      document.dispatchEvent(new CustomEvent('chat-action-reconcile'));
+      const nextStatus = servicePlanDraft?.status;
+      toast(nextStatus === 'trial_required'
+        ? `${routineTrial.routineLabel}已授权；整句安排还需一次试运行`
+        : nextStatus === 'pending'
+          ? `${routineTrial.routineLabel}已授权；请确认整句中的剩余设置`
+          : nextStatus === 'executed'
+            ? '整句服务安排已完成，可在回执期限内一起撤销'
+            : `${routineTrial.routineLabel}已持续开启，仅进入提醒中心`, 'ok');
     } catch (error) {
       confirm.disabled = false;
       toast(error.message || '未能持续开启；现有设置没有改变', 'err');
@@ -571,30 +669,111 @@ export function init(container) {
     if (!input.value.trim()) { toast('先用一句话描述你希望深脉怎么服务'); return; }
     button.disabled = true;
     try {
-      servicePlanDraft = await api.previewServicePlan(input.value.trim());
-      renderServicePlanDraft(container, servicePlanDraft);
+      await previewServiceIntent(input.value.trim(), { focus: true });
     } catch (error) {
       toast(error.message || '暂时无法理解这条安排', 'err');
     } finally { button.disabled = false; }
   });
   container.querySelector('#ov-service-draft').addEventListener('click', async e => {
     if (e.target.closest('[data-service-discard]')) {
-      servicePlanDraft = null;
-      renderServicePlanDraft(container, null);
+      const discardable = servicePlanDraft
+        && ['pending', 'trial_required'].includes(servicePlanDraft.status);
+      if (!discardable) {
+        servicePlanDraft = null;
+        renderServicePlanDraft(container, null);
+        return;
+      }
+      try {
+        await api.mutateChatAction('dismiss', servicePlanDraft.id);
+        await syncProfile();
+        state.routine = await api.routineStatus();
+        renderRoutine(container, state.routine);
+        servicePlanDraft = null;
+        renderServicePlanDraft(container, null);
+        bus.dispatchEvent(new CustomEvent('market-routine', { detail: state.routine }));
+        document.dispatchEvent(new CustomEvent('chat-action-reconcile'));
+        toast('已取消整句安排；本轮试运行授权也已恢复', 'ok');
+      } catch (error) {
+        try {
+          const status = await api.chatActionStatus([servicePlanDraft.id]);
+          if (status.plans?.[0]?.status === 'dismissed') {
+            await syncProfile();
+            state.routine = await api.routineStatus();
+            renderRoutine(container, state.routine);
+            servicePlanDraft = null;
+            renderServicePlanDraft(container, null);
+            bus.dispatchEvent(new CustomEvent('market-routine', { detail: state.routine }));
+            document.dispatchEvent(new CustomEvent('chat-action-reconcile'));
+            toast('已核对，整句安排已经取消', 'ok');
+            return;
+          }
+          if (status.plans?.[0]) {
+            servicePlanDraft = status.plans[0];
+            renderServicePlanDraft(container, servicePlanDraft);
+          }
+        } catch { /* 保留行动单，避免把未知结果伪装成已取消 */ }
+        toast(error.message || '未能取消，请刷新后核对当前设置', 'err');
+      }
+      return;
+    }
+    const undo = e.target.closest('[data-service-undo]');
+    if (undo && servicePlanDraft) {
+      undo.disabled = true;
+      try {
+        const result = await api.mutateChatAction('undo', servicePlanDraft.id);
+        await syncProfile();
+        state.routine = await api.routineStatus();
+        renderRoutine(container, state.routine);
+        servicePlanDraft = { ...(result.plan || servicePlanDraft), receipt: result.receipt || null };
+        renderServicePlanDraft(container, servicePlanDraft);
+        bus.dispatchEvent(new CustomEvent('market-routine', { detail: state.routine }));
+        toast(result.receipt?.summary || '已撤销这次服务调整', 'ok');
+      } catch (error) {
+        try {
+          const status = await api.chatActionStatus([servicePlanDraft.id]);
+          if (status.plans?.[0]?.status === 'undone') {
+            servicePlanDraft = status.plans[0];
+            await syncProfile();
+            state.routine = await api.routineStatus();
+            renderRoutine(container, state.routine);
+            renderServicePlanDraft(container, servicePlanDraft);
+            document.dispatchEvent(new CustomEvent('chat-action-reconcile'));
+            toast(servicePlanDraft.receipt?.summary || '已核对，这次服务调整已撤销', 'ok');
+            return;
+          }
+        } catch { /* 保留原行动单，明确显示本次错误 */ }
+        undo.disabled = false;
+        toast(error.message || '撤销失败；当前设置没有改变', 'err');
+      }
       return;
     }
     if (!e.target.closest('[data-service-apply]') || !servicePlanDraft) return;
     const button = e.target.closest('[data-service-apply]');
     button.disabled = true;
     try {
-      const result = await api.applyServicePlan(servicePlanDraft.draft);
-      state.routine = result.routine;
+      const result = await api.mutateChatAction('confirm', servicePlanDraft.id);
       await syncProfile();
-      renderRoutine(container, result.routine);
-      servicePlanDraft = null;
-      renderServicePlanDraft(container, null);
-      toast('服务安排已确认并生效', 'ok');
+      state.routine = await api.routineStatus();
+      renderRoutine(container, state.routine);
+      servicePlanDraft = { ...(result.plan || servicePlanDraft), receipt: result.receipt || null };
+      renderServicePlanDraft(container, servicePlanDraft);
+      bus.dispatchEvent(new CustomEvent('market-routine', { detail: state.routine }));
+      toast(result.receipt?.summary || '服务安排已确认并生效', 'ok');
     } catch (error) {
+      try {
+        const status = await api.chatActionStatus([servicePlanDraft.id]);
+        if (status.plans?.[0]) {
+          servicePlanDraft = status.plans[0];
+          renderServicePlanDraft(container, servicePlanDraft);
+          if (['executed', 'undone', 'no_change'].includes(servicePlanDraft.status)) {
+            await syncProfile();
+            state.routine = await api.routineStatus();
+            renderRoutine(container, state.routine);
+            toast(servicePlanDraft.receipt?.summary || '已核对，服务安排已生效', 'ok');
+            return;
+          }
+        }
+      } catch { /* 保留原行动单，明确显示本次错误 */ }
       toast(error.message || '应用服务安排失败', 'err');
     } finally { button.disabled = false; }
   });
@@ -716,6 +895,7 @@ export function init(container) {
   refreshRoutineEffectiveness(container);
   refreshObservationRules(container);
   refreshAiService(container);
+  refreshServiceInventory(container);
 
   container.querySelector('#ov-cockpit-refresh').addEventListener('click', async e => {
     e.currentTarget.disabled = true;
@@ -740,7 +920,7 @@ export function init(container) {
             state.researchSuggestions = prepared.suggestions;
             bus.dispatchEvent(new CustomEvent('research-suggestions', { detail: prepared.suggestions }));
           }
-          document.querySelector('.nav-item[data-page="strategy"]')?.click();
+          document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'strategy' } }));
           document.dispatchEvent(new CustomEvent('research-suggestion-prepare', { detail: prepared }));
           await refreshResearchCockpit(container);
           toast('研究草稿已载入；下一步仍由你检查并预览');
@@ -750,7 +930,7 @@ export function init(container) {
         return;
       }
       if (item?.sourceType === 'workflow' && item.nextAction?.workflowId) {
-        document.querySelector('.nav-item[data-page="strategy"]')?.click();
+        document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'strategy' } }));
         document.dispatchEvent(new CustomEvent('research-workflow-open', {
           detail: { workflowId: item.nextAction.workflowId },
         }));
@@ -767,7 +947,7 @@ export function init(container) {
         }
         return;
       }
-      document.querySelector(`.nav-item[data-page="${navigate.dataset.cockpitPage}"]`)?.click();
+      document.dispatchEvent(new CustomEvent('nav', { detail: { page: navigate.dataset.cockpitPage } }));
       return;
     }
     if (ask) {
@@ -777,12 +957,22 @@ export function init(container) {
     if (!control) return;
     control.disabled = true;
     try {
-      const result = await api.mutateResearchCockpit(control.dataset.cockpitAction, itemId);
+      const action = control.dataset.cockpitAction;
+      const patch = action === 'toggle_pin' ? { pinned: !Boolean(item?.pinned) }
+        : action === 'raise_priority' ? { priorityAdjustment: Math.min(30, Number(item?.adjustment || 0) + 10) }
+        : action === 'lower_priority' ? { priorityAdjustment: Math.max(-30, Number(item?.adjustment || 0) - 10) }
+        : action === 'snooze' ? { snoozePreset: 'tomorrow_0900' }
+        : { priorityAdjustment: 0, pinned: false, snoozePreset: 'clear' };
+      const clientRequestId = `cockpit-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+      const result = await api.mutateResearchCockpit('set_task_preference', itemId, {
+        taskKey: item?.taskKey || itemId, stateFingerprint: item?.stateFingerprint,
+        clientRequestId, patch, surface: 'today',
+      });
       state.cockpit = result.cockpit;
       bus.dispatchEvent(new CustomEvent('research-cockpit', { detail: result.cockpit }));
       const messages = {
         raise_priority: '已提高优先级 10 分', lower_priority: '已降低优先级 10 分',
-        toggle_pin: item?.pinned ? '已取消置顶' : '已置顶', snooze: '已稍后到明天 08:30',
+        toggle_pin: item?.pinned ? '已取消置顶' : '已置顶', snooze: '已稍后到明天 09:00',
         reset: '已恢复系统默认排序',
       };
       toast(messages[control.dataset.cockpitAction] || '研究队列已更新', 'ok');
@@ -875,10 +1065,72 @@ const COCKPIT_LEVELS = {
 };
 
 async function refreshResearchCockpit(container) {
-  const value = await api.researchCockpit();
-  state.cockpit = value;
-  renderResearchCockpit(container, value);
-  return value;
+  const desk = await refreshServiceDesk();
+  renderWhaleServiceDesk(container, desk);
+  renderResearchCockpit(container, desk.research);
+  return desk.research;
+}
+
+function compactDeskTime(value) {
+  if (!value) return '时点见原始任务';
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value).slice(0, 16);
+  return date.toLocaleString('zh-CN', {
+    month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  });
+}
+
+function renderWhaleServiceDesk(container, desk) {
+  const root = container.querySelector('#ov-whale-primary');
+  if (!root) return;
+  const value = desk || {};
+  const task = value.primaryTask;
+  const services = value.services || {};
+  const summary = services.summary || {};
+  const issue = services.issue;
+  const card = container.querySelector('#ov-proactive');
+  card.dataset.tone = issue ? 'warn' : 'neutral';
+  container.querySelector('#ov-proactive-status').textContent = issue ? '有服务需要核对' : '事项已核对';
+  const asOf = container.querySelector('#ov-whale-asof');
+  if (asOf) asOf.textContent = value.asOf ? `核对于 ${compactDeskTime(value.asOf)}` : '本机状态待核对';
+  if (!task) {
+    root.dataset.state = issue ? 'degraded' : 'quiet';
+    root.innerHTML = issue ? `
+      <div class="whale-primary-kicker"><span>有服务需要你留意</span><em>${esc(issue.statusLabel || '需要检查')}</em></div>
+      <h3>${esc(issue.label || '一项服务')}受到影响</h3>
+      <p>${esc(issue.health?.reason || issue.summary || '打开服务详情查看当前状态。')}</p>
+      <div class="whale-primary-actions"><button class="btn primary" type="button" id="ov-whale-service-issue">查看受影响服务</button><button class="btn ghost" type="button" data-whale-chat>问鲸小财解释</button></div>` : `
+      <div class="whale-primary-kicker"><span>现在先处理</span><em>安静观察中</em></div>
+      <h3>目前没有必须处理的事项</h3>
+      <p>${summary.activeCount ? `深脉仍在替你运行 ${Number(summary.activeCount)} 项服务，有实质变化再提醒。` : '还没有持续运行的服务；任何持续访问都会先让你确认。'}</p>
+      <div class="whale-primary-actions"><button class="btn primary" type="button" data-whale-chat>${summary.activeCount ? '问鲸小财' : '看看能做什么'}</button></div>`;
+  } else {
+    const evidence = task.evidence || {};
+    const result = task.role === 'result' || task.taskResult;
+    root.dataset.state = task.sourceType === 'data_health' ? 'degraded' : 'task';
+    root.innerHTML = `
+      <div class="whale-primary-kicker"><span>${result ? '新研究结果' : task.role === 'continuity' ? '继续上次任务' : '现在先处理'}</span><em>${esc(evidence.status || '等待核对')}</em></div>
+      <h3>${esc(task.title || '有一项研究任务需要处理')}</h3>
+      <p><b>为什么现在：</b>${esc(task.reason || '来自你的明确关注。')}</p>
+      <div class="whale-primary-meta">核对于 ${esc(compactDeskTime(task.dataAsOf))} · ${esc(task.sourceLabel || '本机研究记录')}${Number(evidence.available || 0) ? ` · ${Number(evidence.available)} 条候选依据` : ''}</div>
+      <div class="whale-primary-actions"><button class="btn primary" type="button" data-whale-task-open>${esc(task.nextAction?.label || '查看并继续')}</button><button class="btn ghost" type="button" data-whale-task-open>稍后处理或问原因</button></div>`;
+  }
+  root.querySelector('[data-whale-chat]')?.addEventListener('click', () => {
+    if (issue) {
+      document.dispatchEvent(new CustomEvent('whale-command', {
+        detail: { text: `解释${issue.label}的当前状态` },
+      }));
+    } else {
+      document.dispatchEvent(new CustomEvent('open-assistant'));
+    }
+  });
+  root.querySelector('#ov-whale-service-issue')?.addEventListener('click', () => {
+    container.querySelector('#ov-service-manage')?.click();
+  });
+  serviceInventoryStatus = {
+    summary, groups: services.groups || [], delivery: services.delivery || {},
+  };
+  renderServiceCenterStatus(container);
 }
 
 function renderResearchCockpit(container, snapshot) {
@@ -887,7 +1139,7 @@ function renderResearchCockpit(container, snapshot) {
   const value = snapshot || {};
   const summary = value.summary || {};
   root.querySelector('#ov-cockpit-summary').textContent = summary.total
-    ? `共 ${summary.total} 项 · 现在处理 ${summary.now || 0} · 接下来 ${summary.next || 0}${summary.snoozed ? ` · 稍后 ${summary.snoozed}` : ''}`
+    ? `另外 ${Math.max(0, Number(summary.total) - (state.serviceDesk?.primaryTask ? 1 : 0))} 项 · 展开后可查看完整排序与调整`
     : '当前没有必须处理的研究任务；新增自选、保存假设或开启提醒后会自动汇总。';
   const map = value.map || {};
   root.querySelector('#ov-cockpit-map').innerHTML = [
@@ -993,6 +1245,7 @@ function renderAiService(container) {
     <div data-status="${esc(job.status || '')}"><span>${esc(job.workflowTitle || '研究流程')}</span><em>${esc(labels[job.status] || job.status || '未知')}</em><time>${esc(eventTime(job.finishedAt || job.startedAt || job.createdAt))}</time>${job.usage?.total_tokens ? `<small>${Number(job.usage.total_tokens)} tokens</small>` : ''}</div>`).join('')}` : '<span class="muted">还没有 AI 值班调用；完成上方步骤后，回执会出现在这里。</span>';
   root.querySelector('#ov-ai-service-boundary').textContent = value.boundary || 'AI 草稿不会自动保存为研究结论或触发交易。';
   renderServiceCenterStatus(container, state.routine, state.eventImpact);
+  scheduleServiceInventoryRefresh(container);
 }
 
 async function refreshAiService(container) {
@@ -1011,7 +1264,24 @@ async function refreshAiService(container) {
 function renderServiceCenterStatus(container, routine = state.routine, eventImpact = state.eventImpact) {
   const root = container.querySelector('#ov-service-status');
   if (!root) return;
-  const status = buildServiceCenterStatus(routine, eventImpact, observationStatus, aiServiceStatus);
+  const inventory = serviceInventoryStatus;
+  const groups = Array.isArray(inventory?.groups) ? inventory.groups : [];
+  const blocked = groups.find(row => row.status === 'blocked');
+  const degraded = groups.find(row => row.status === 'degraded');
+  const issue = blocked || degraded;
+  const paused = groups.some(row => row.status === 'paused');
+  const next = groups.filter(row => row.nextAt)
+    .sort((left, right) => Date.parse(left.nextAt) - Date.parse(right.nextAt))[0];
+  const fallback = buildServiceCenterStatus(routine, eventImpact, observationStatus, aiServiceStatus);
+  const status = inventory ? {
+    state: blocked ? 'error' : degraded ? 'warning'
+      : Number(inventory.summary?.activeCount || 0) ? 'active' : paused ? 'paused' : 'off',
+    stateLabel: blocked ? '需要处理' : degraded ? '部分降级'
+      : Number(inventory.summary?.activeCount || 0) ? '服务中' : paused ? '已暂停' : '未开启',
+    summary: inventory.summary?.text || '主动服务状态已核对',
+    next: next?.nextAt ? `下一次 ${eventTime(next.nextAt)} · ${next.label}` : '当前没有已安排的下一次服务',
+    alert: issue?.health?.reason || '',
+  } : fallback;
   root.dataset.state = status.state;
   root.querySelector('#ov-service-status-state').textContent = status.stateLabel;
   root.querySelector('#ov-service-status-summary').textContent = status.summary;
@@ -1019,8 +1289,25 @@ function renderServiceCenterStatus(container, routine = state.routine, eventImpa
   const alert = root.querySelector('#ov-service-status-alert');
   alert.hidden = !status.alert;
   alert.textContent = status.alert;
-  root.querySelector('#ov-service-manage').textContent = status.state === 'error'
-    ? '检查主动服务' : '管理主动服务';
+  root.querySelector('#ov-service-manage').textContent = '管理全部服务';
+}
+
+async function refreshServiceInventory(container) {
+  const generation = ++serviceInventoryGeneration;
+  try {
+    const result = await api.serviceInventory();
+    if (generation !== serviceInventoryGeneration) return;
+    serviceInventoryStatus = result;
+  } catch {
+    if (generation !== serviceInventoryGeneration) return;
+    serviceInventoryStatus = null;
+  }
+  renderServiceCenterStatus(container);
+}
+
+function scheduleServiceInventoryRefresh(container) {
+  clearTimeout(serviceInventoryRefreshTimer);
+  serviceInventoryRefreshTimer = setTimeout(() => refreshServiceInventory(container), 120);
 }
 
 function renderEventImpact(container, snapshot) {
@@ -1031,6 +1318,7 @@ function renderEventImpact(container, snapshot) {
   const enabled = config.enabled === true;
   const runtimeState = value.state || value.runtime && value.runtime.state || (enabled ? 'starting' : 'disabled');
   renderServiceCenterStatus(container, state.routine, value);
+  scheduleServiceInventoryRefresh(container);
   root.dataset.state = runtimeState;
   root.querySelector('#ov-event-state').textContent = EVENT_STATE_LABELS[runtimeState] || runtimeState;
   root.querySelector('#ov-event-toggle').textContent = enabled ? '关闭事件雷达' : '授权开启';
@@ -1113,18 +1401,30 @@ function renderServicePlanDraft(container, plan) {
   if (!target) return;
   target.hidden = !plan;
   if (!plan) { target.innerHTML = ''; return; }
-  const understood = (plan.understood || []).map(row => `<li>${esc(row)}</li>`).join('');
-  const unresolved = (plan.unresolved || []).map(row => `<li class="unresolved">${esc(row)}</li>`).join('');
-  const noChanges = !(plan.changes || []).length;
-  const firstEnabledKind = (plan.changes || []).find(row =>
+  const action = plan.action || {};
+  const understood = (action.understood || []).map(row => `<li>${esc(row)}</li>`).join('');
+  const unresolved = (action.unresolved || []).map(row => `<li class="unresolved">${esc(row)}</li>`).join('');
+  const changes = action.changes || [];
+  const noChanges = !changes.length || plan.status === 'no_change';
+  const trialRequired = plan.status === 'trial_required';
+  const firstEnabledKind = changes.find(row =>
     row?.to === true && String(row?.field || '').startsWith('marketRoutine.tasks.'))
     ?.field?.split('.').pop();
-  const applyLabel = firstEnabledKind ? '直接持续开启' : '确认应用';
+  const completed = plan.status === 'executed' || plan.status === 'undone';
+  const statusLabels = {
+    pending: '待你确认', executed: plan.receipt?.summary || '已生效', undone: plan.receipt?.summary || '已撤销',
+    dismissed: '已放弃', expired: '行动单已过期，请重新生成', stale: '设置已变化，请重新生成',
+    failed: plan.failure || '应用失败', unknown: '结果待核对，请刷新状态', unavailable: '行动单已归档',
+    no_change: '当前设置已符合这句话', trial_required: '首次开启前需先试运行', executing: '正在应用',
+  };
+  const statusText = statusLabels[plan.status] || '当前状态待核对';
+  const canUndo = plan.status === 'executed' && plan.reversible && plan.undoUntil
+    && Date.parse(plan.undoUntil) > Date.now();
   target.innerHTML = `
-    <div class="service-plan-summary"><b>我理解的是</b><span>置信度 ${Math.round((plan.confidence || 0) * 100)}%</span></div>
+    <div class="service-plan-summary"><b>${completed ? '行动回执' : '我理解的是'}</b><span role="status" aria-live="polite">${esc(statusText)}</span></div>
     <ul>${understood || '<li>暂未识别出可应用设置</li>'}${unresolved}</ul>
-    <p>${esc(plan.boundary || '')}</p>
-    <div class="service-plan-actions">${firstEnabledKind ? `<button class="btn sm primary" data-routine-trial="${esc(firstEnabledKind)}">先试运行“${esc(ROUTINE_TASK_LABELS[firstEnabledKind] || '主动服务')}”</button>` : ''}<button class="btn sm ${firstEnabledKind ? 'ghost' : 'primary'}" data-service-apply ${noChanges ? 'disabled' : ''}>${applyLabel} ${noChanges ? '' : `(${plan.changes.length} 项变化)`}</button><button class="btn sm ghost" data-service-discard>放弃</button></div>`;
+    <p>${esc(plan.detail || '确认前不会修改设置，也不会执行交易。')}</p>
+    <div class="service-plan-actions">${trialRequired && firstEnabledKind ? `<button class="btn sm primary" data-routine-trial="${esc(firstEnabledKind)}">先试运行“${esc(ROUTINE_TASK_LABELS[firstEnabledKind] || '主动服务')}”</button>` : ''}${plan.status === 'pending' ? `<button class="btn sm primary" data-service-apply ${noChanges ? 'disabled' : ''}>确认应用 (${changes.length} 项变化)</button>` : ''}${canUndo ? '<button class="btn sm" data-service-undo>撤销这次调整</button>' : ''}<button class="btn sm ghost" data-service-discard>${['pending', 'trial_required'].includes(plan.status) ? '取消整句安排' : '关闭'}</button></div>`;
 }
 
 const OBS_SIGNAL_LABELS = {
@@ -1183,6 +1483,7 @@ function renderObservationDraft(container) {
 function renderObservationRules(container, snapshot) {
   observationStatus = snapshot || { rules: [] };
   renderServiceCenterStatus(container);
+  scheduleServiceInventoryRefresh(container);
   const root = container.querySelector('#ov-observation-list');
   if (!root) return;
   const rows = observationStatus.rules || [];
@@ -1298,6 +1599,7 @@ function renderRoutine(container, routine) {
   root.querySelector('#ov-routine-pause').disabled = !(value.config && value.config.enabled);
   root.querySelector('#ov-routine-pause').textContent = stateName === 'paused' ? '恢复服务' : '暂停到明早';
   renderServiceCenterStatus(container, value, state.eventImpact);
+  scheduleServiceInventoryRefresh(container);
 }
 
 async function refreshRoutine(container) {
@@ -1305,6 +1607,10 @@ async function refreshRoutine(container) {
     const routine = await api.routineStatus();
     state.routine = routine;
     renderRoutine(container, routine);
+    if (routine.latestServiceAction) {
+      servicePlanDraft = routine.latestServiceAction;
+      renderServicePlanDraft(container, servicePlanDraft);
+    }
   } catch {
     const root = container.querySelector('#ov-routine');
     if (root) {
@@ -1370,35 +1676,12 @@ function renderProactiveBrief(container, data) {
     asOf: state.lastUpdate,
   });
   currentBrief = brief;
-  const read = isBriefRead(brief.id);
-  card.classList.toggle('read', read);
-  card.dataset.tone = brief.tone;
-  container.querySelector('#ov-proactive-period').textContent = `${brief.period}主动简报`;
-  container.querySelector('#ov-proactive-status').textContent = read ? '已读' : brief.status;
-  container.querySelector('#ov-proactive-title').textContent = brief.headline;
   container.querySelector('#ov-proactive-summary').textContent = brief.summary;
   container.querySelector('#ov-proactive-facts').innerHTML = brief.facts.length
     ? brief.facts.map(item => `<div class="proactive-fact"><span>${esc(item.label)}</span><b class="num">${esc(item.value)}</b></div>`).join('')
     : '<div class="proactive-fact"><span>状态</span><b>等待首轮数据</b></div>';
-  container.querySelector('#ov-proactive-actions').innerHTML = brief.actions.map((item, index) => `
-    <article class="proactive-action ${esc(item.tone)}">
-      <div class="proactive-action-index">${index + 1}</div>
-      <div class="proactive-action-copy"><b>${esc(item.title)}</b><span>${esc(item.detail)}</span></div>
-      <button class="btn sm" data-brief-page="${esc(item.page)}">${esc(item.label)}</button>
-    </article>`).join('');
   container.querySelector('#ov-proactive-evidence').innerHTML = brief.evidence
     .map(item => `<span>${esc(item)}</span>`).join('');
-  const handleButton = container.querySelector('#ov-proactive-handle');
-  const hasData = Boolean(brief.dataDate);
-  handleButton.disabled = !hasData;
-  handleButton.textContent = hasData ? (read ? '标记未读' : '标记已读') : '等待数据';
-  handleButton.setAttribute('aria-pressed', String(read));
-  container.querySelector('#ov-ask-harness').disabled = !hasData;
-  const more = container.querySelector('#ov-proactive-more');
-  const hiddenActions = Math.max(0, brief.actions.length - 1);
-  more.hidden = hiddenActions === 0;
-  more.textContent = `查看另外 ${hiddenActions} 项`;
-  card.classList.remove('mobile-expanded');
 }
 
 function renderIndices(el, indices) {
@@ -1511,7 +1794,7 @@ export async function refresh(container, data) {
   const hasTodaySnap = (em.history || []).some(s => s.date === em.date);
   const hasTodayJournal = loadJournal().some(j => j.date === em.date);
   if (closedNow && hasTodaySnap && !hasTodayJournal && !flags.some(flag => flag.text.includes('复盘还没写'))) {
-    flags.push({ type: 'info', text: '📝 今日已收盘、情绪快照已记录，但复盘还没写——去策略页一键生成' });
+    flags.push({ type: 'info', text: '📝 今日已收盘、情绪快照已记录，但复盘还没写——去研究页一键生成' });
   }
   container.querySelector('#ov-flags-n').textContent = flags.length ? flags.length + ' 条' : '';
   const warns = flags.filter(f => f.type === 'warn' || f.type === 'risk');

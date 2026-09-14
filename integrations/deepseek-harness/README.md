@@ -25,6 +25,8 @@ Harness Web，并以 SHA-256 校验独立版与 `/deeppulse/` 的一致性。不
 
 ## 协议
 
+缠论图表解释使用[专用快照协议](chan-harness-protocol.md)和空白的 `deeppulse-chan` 会话，复用 Harness 模型；生成后按请求和快照标识回填，不经过普通聊天上下文或独立供应商接口。同步脚本安装[专用预设](presets/deeppulse-chan/README.md)及[客户端文件映射](chan-harness-files.json)，不改变默认会话配置。
+
 完整消息格式见 [bridge-protocol-v3.md](bridge-protocol-v3.md)；旧的只发送分析请求仍兼容
 [bridge-protocol-v2.md](bridge-protocol-v2.md)。
 

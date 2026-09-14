@@ -1,9 +1,11 @@
 /* 深脉 DeepPulse — 策略页（情绪周期策略引擎 · 复盘与日记） */
 
-import { api } from '../api.js?v=1.42.8';
-import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=1.42.3';
-import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=1.42.3';
-import { EMBEDDED, askDeepSeek, generateWithDeepSeek } from '../bridge.js?v=1.42.8';
+import { api } from '../api.js?v=2.5.14';
+import { loadJournal, saveJournalEntry, deleteJournalEntry, bus, state, syncProfile } from '../store.js?v=2.5.14';
+import { esc, toast, PHASE_COLORS, emptyState, downloadText } from '../util.js?v=2.5.14';
+import { EMBEDDED, askDeepSeek, generateWithDeepSeek } from '../bridge.js?v=2.5.14';
+import { validateResearchStep, setResearchWizardStep } from '../research-wizard.js?v=2.5.14';
+import { researchTaskPresentation, researchTimeline } from '../research-presentation.js?v=2.5.14';
 
 let built = false;
 let lastEm = null;   // 最近一次情绪数据（导出复盘/日历用）
@@ -15,6 +17,7 @@ let researchWorkflowPreview = null;
 let activeWorkflowTemplate = null;
 let activeWorkflowOrigin = null;
 let researchSuggestionData = null;
+let researchSuggestionsExpanded = false;
 let activeResearchSuggestion = null;
 let suggestionDraftBackup = null;
 let pendingWorkflowFocus = '';
@@ -25,6 +28,8 @@ let aiDutyPreview = null;
 let aiDutyTarget = null;
 let workflowDeletePreview = null;
 let workflowDeleteTarget = null;
+let selectedResearchId = '';
+let researchListFilter = 'all';
 
 const MATRIX = [
   { phase: '冰点期', color: 'blue', range: '0≤T<20', pos: '0-2成', tip: '低暴露场景 · 等修复证据' },
@@ -69,13 +74,22 @@ export function init(container) {
   if (built) return;
   built = true;
   container.innerHTML = `
-    <div class="grid g12">
-      <div class="card span-8">
+    <header class="research-page-head">
+      <div><span class="proactive-kicker">从问题到结论</span><h2>把每次判断变成可追溯的研究</h2><p>默认先看研究任务；复盘和模型细节按需展开，不再堆在同一屏。</p></div>
+      <button type="button" class="btn primary" id="st-new-research">新建研究</button>
+    </header>
+    <nav class="research-view-tabs" id="st-view-tabs" aria-label="研究视图">
+      <button type="button" class="active" data-research-view="tasks">研究任务</button>
+      <button type="button" data-research-view="review">复盘</button>
+      <button type="button" data-research-view="advanced">查看依据与高级设置</button>
+    </nav>
+    <div class="grid g12 research-view-grid" data-active-view="tasks">
+      <div class="card span-8 research-group research-advanced">
         <div class="card-head"><div class="card-title">今日情绪诊断</div><div class="card-sub" id="st-diag-date">--</div></div>
         <div id="st-diag"></div>
       </div>
 
-      <div class="card span-4">
+      <div class="card span-4 research-group research-advanced">
         <div class="card-head"><div class="card-title">模型风险暴露矩阵</div><div class="card-sub">情景研究参考，不是用户仓位建议</div></div>
         <div class="pos-matrix" id="st-matrix"></div>
         <div style="margin-top:12px;font-size:11.5px;color:var(--text-3);line-height:1.8">
@@ -84,17 +98,17 @@ export function init(container) {
         </div>
       </div>
 
-      <div class="card span-6">
+      <div class="card span-6 research-group research-advanced">
         <div class="card-head"><div class="card-title">风险清单</div><div class="card-sub">引擎自动扫描</div></div>
         <div id="st-risks"></div>
       </div>
 
-      <div class="card span-6">
+      <div class="card span-6 research-group research-advanced">
         <div class="card-head"><div class="card-title">打分贡献榜</div><div class="card-sub">谁在推高/拖累情绪</div></div>
         <div id="st-contrib"></div>
       </div>
 
-      <div class="card span-12">
+      <div class="card span-12 research-group research-advanced">
         <div class="card-head"><div class="card-title">⚙️ 引擎调教</div><div class="card-sub">先在草稿中预览温度影响，确认后才应用到引擎</div></div>
         <div class="tune-grid" id="st-tune"></div>
         <div style="margin-top:10px;display:flex;gap:8px;align-items:center">
@@ -105,54 +119,63 @@ export function init(container) {
         </div>
       </div>
 
-      <section class="card span-12 research-suggestion-inbox" aria-labelledby="st-suggestion-title">
+      <section class="card span-12 research-suggestion-inbox research-group research-tasks" aria-labelledby="st-suggestion-title">
         <div class="card-head research-suggestion-head">
           <div><div class="card-title" id="st-suggestion-title">📥 主动研究建议</div><div class="card-sub">基于你的明确关注与研究记录 · 默认只进入这里</div></div>
-          <div class="research-suggestion-summary"><span id="st-suggestion-summary">正在整理…</span><button type="button" class="btn sm ghost" id="st-suggestion-refresh">重新整理</button></div>
+          <div class="research-suggestion-summary"><span id="st-suggestion-summary">正在整理…</span><button type="button" class="btn sm" id="st-suggestion-toggle" aria-expanded="false">查看</button><button type="button" class="btn sm ghost" id="st-suggestion-refresh">重新整理</button></div>
         </div>
         <p class="hypothesis-boundary">建议只提出值得验证的问题，不代表看多、看空或买卖判断。载入只填写草稿，不会访问来源、预览权限、创建或运行流程。</p>
-        <div class="research-suggestion-layout">
+        <div class="research-suggestion-layout" id="st-suggestion-layout" hidden>
           <div class="research-suggestion-list" id="st-suggestion-list"><div class="empty compact">正在读取主动研究建议…</div></div>
           <article class="research-suggestion-detail" id="st-suggestion-detail" tabindex="-1"><div class="empty compact">选择一条建议，查看它为什么出现、还缺什么证据。</div></article>
         </div>
       </section>
 
-      <section class="card span-12 workflow-studio" aria-labelledby="st-workflow-title">
+      <section class="card span-12 workflow-studio research-group research-tasks" aria-labelledby="st-workflow-title">
         <div class="card-head workflow-head">
-          <div><div class="card-title" id="st-workflow-title">🧭 研究流程</div><div class="card-sub">先预览范围与权限 · 再创建、执行和复盘</div></div>
+          <div><div class="card-title" id="st-workflow-title">我的研究</div><div class="card-sub">围绕一个问题，查看事实、解释和下一步</div></div>
           <div class="workflow-summary" id="st-workflow-summary">正在读取…</div>
         </div>
-        <p class="hypothesis-boundary">把研究对象、问题、证据源、复盘时点和输出方式组合成一个可控任务。预览不会访问外部数据；DeepSeek 只能建议拆解，不能替你确认权限。</p>
-        <section class="ai-provider-banner" id="st-ai-provider-banner" data-state="loading" aria-live="polite"><div><b>后台 AI：正在读取连接状态…</b><p>Harness 会话不会被关闭页面后的 AI 值班使用。</p></div></section>
+        <details class="research-service-settings"><summary>后台 AI 连接与服务设置</summary><section class="ai-provider-banner" id="st-ai-provider-banner" data-state="loading" aria-live="polite"><div><b>后台 AI：正在读取连接状态…</b><p>Harness 会话不会被关闭页面后的 AI 值班使用。</p></div></section></details>
         <div class="workflow-origin-banner" id="st-wf-origin-banner" hidden></div>
-        <div class="workflow-builder">
+        <div class="workflow-builder" id="st-workflow-builder" hidden>
           <form id="st-workflow-form" class="workflow-form" autocomplete="off">
+            <ol class="research-wizard-progress" aria-label="创建研究进度"><li data-wizard-step="1" aria-current="step">1 研究什么</li><li data-wizard-step="2">2 用什么证据</li><li data-wizard-step="3">3 复盘与确认</li></ol>
+            <section data-wizard-panel="1"><h3 tabindex="-1">你想验证什么？</h3>
             <div class="workflow-field workflow-title-field"><label for="st-wf-title">流程名称</label><input id="st-wf-title" maxlength="120" placeholder="例如：工业富联算力热点验证"></div>
             <div class="workflow-field"><label for="st-wf-target-type">研究对象</label><div class="workflow-inline"><select id="st-wf-target-type"><option value="stock">股票</option><option value="market">市场</option><option value="theme">主题</option><option value="custom">自定义</option></select><input id="st-wf-code" maxlength="6" inputmode="numeric" placeholder="601138"><input id="st-wf-name" maxlength="80" placeholder="工业富联"></div></div>
             <div class="workflow-field"><label for="st-wf-question">我想验证的问题</label><textarea id="st-wf-question" maxlength="1200" placeholder="例如：近期算力热点是否获得公司公告、行情结构和宏观背景的共同支持？"></textarea></div>
-            <fieldset class="workflow-options"><legend>证据来源（创建后仍需手动执行）</legend>
+            </section>
+            <section data-wizard-panel="2" hidden><h3 tabindex="-1">选择证据，不急着下结论</h3><p>现在只选择范围，不会读取来源；创建后仍由你手动运行。</p>
+            <fieldset class="workflow-options" id="st-wf-sources" tabindex="-1"><legend>证据来源（创建后仍需手动执行）</legend>
               <label><input type="checkbox" name="wf-source" value="official_disclosures" checked><span><b>官方披露</b><small>巨潮公告原文</small></span></label>
               <label><input type="checkbox" name="wf-source" value="market_quote" checked><span><b>公开行情</b><small>通达信优先、双备援</small></span></label>
               <label><input type="checkbox" name="wf-source" value="tdx_local"><span><b>通达信复核</b><small>本机只读</small></span></label>
               <label><input type="checkbox" name="wf-source" value="akshare_macro" checked><span><b>AKShare</b><small>宏观与跨市场背景</small></span></label>
               <label><input type="checkbox" name="wf-source" value="event_news"><span><b>事件快讯</b><small>需已开启事件雷达</small></span></label>
             </fieldset>
-            <fieldset class="workflow-options compact"><legend>输出方式</legend>
+            </section>
+            <section data-wizard-panel="3" hidden><h3 tabindex="-1">什么时候回来复盘？</h3><p>持续值守与后台 AI 默认不开启，创建后可分别设置和授权。</p>
+            <details class="research-output-options"><summary>高级：输出方式与模板</summary><fieldset class="workflow-options compact"><legend>输出方式</legend>
               <label><input type="checkbox" name="wf-output" value="dashboard_card" checked><span><b>研究卡片</b></span></label>
               <label><input type="checkbox" name="wf-output" value="review_note" checked><span><b>到期复盘</b></span></label>
               <label><input type="checkbox" name="wf-output" value="deepseek_brief" checked><span><b>DeepSeek 简报</b></span></label>
             </fieldset>
-            <div class="workflow-settings">
               <label>类型<select id="st-wf-kind"><option value="one_off">一次性任务</option><option value="template">可复用模板</option></select></label>
+            </details>
+            <div class="workflow-settings">
               <label>复盘窗口<select id="st-wf-days"><option value="1">1 个工作日</option><option value="3">3 个工作日</option><option value="5" selected>5 个工作日</option><option value="10">10 个工作日</option><option value="20">20 个工作日</option></select></label>
               <label class="workflow-check"><input type="checkbox" id="st-wf-reminder" checked><span>到期写入本机提醒</span></label>
             </div>
-            <div class="workflow-actions"><button type="button" class="btn primary" id="st-wf-preview">预览流程与权限</button><button type="button" class="btn" id="st-wf-decompose">让 DeepSeek 帮我拆解</button><button type="button" class="btn ghost" id="st-wf-clear">清空草稿</button></div>
+            </section>
+            <p id="st-wizard-error" class="research-wizard-error" role="alert"></p>
+            <div class="workflow-actions"><button type="button" class="btn" id="st-wizard-prev" hidden>上一步</button><button type="button" class="btn primary" id="st-wizard-next">下一步</button><button type="button" class="btn primary" id="st-wf-preview" hidden>预览范围与权限</button><button type="button" class="btn" id="st-wf-decompose">让 DeepSeek 帮我拆解</button><button type="button" class="btn ghost" id="st-wizard-close">收起，保留草稿</button><button type="button" class="btn ghost" id="st-wf-clear">清空并收起</button></div>
             <div class="workflow-ai-suggestion" id="st-wf-suggestion" hidden></div>
           </form>
           <div class="workflow-preview" id="st-wf-preview-panel"><div class="empty compact">填写研究问题后先预览。这里会显示执行步骤、数据源状态和每项待确认权限。</div></div>
         </div>
-        <div class="workflow-list-head"><b>已创建流程</b><span>执行只读取已冻结的来源；暂停和复制不会丢失历史</span></div>
+        <nav class="research-list-filters" id="st-research-filters" aria-label="研究状态筛选"></nav>
+        <div class="workflow-list-head"><b>研究任务</b><span>读取完成不等于结论成立；打开任务查看依据</span></div>
         <div id="st-workflow-list"><div class="empty">正在读取研究流程…</div></div>
       </section>
 
@@ -192,16 +215,16 @@ export function init(container) {
         <div class="research-watch-dialog-actions"><button type="button" class="btn ghost" data-workflow-delete-close>取消</button><button type="button" class="btn danger" id="st-workflow-delete-confirm" disabled>永久删除</button></div>
       </dialog>
 
-      <section class="card span-12 hypothesis-lab" aria-labelledby="st-hyp-title">
+      <details class="card span-12 hypothesis-lab research-group research-tasks" aria-labelledby="st-hyp-title"><summary>独立事件观察与历史假设</summary><p>这些记录尚未与具体研究任务关联，不会按股票名称自动并入研究结论。</p>
         <div class="card-head">
           <div><div class="card-title" id="st-hyp-title">🧪 研究假设</div><div class="card-sub">保存当时判断 · 预设反证 · 到期主动复盘</div></div>
           <div class="hypothesis-summary" id="st-hyp-summary">正在读取…</div>
         </div>
         <p class="hypothesis-boundary">假设保存后不会随行情自动改写。到期提醒只检查本机时间，不会扩大事件数据授权；最终结论必须由你确认。</p>
         <div id="st-hyp-list"><div class="empty">正在读取研究假设…</div></div>
-      </section>
+      </details>
 
-      <section class="card span-12 research-memory-lab" aria-labelledby="st-memory-title">
+      <section class="card span-12 research-memory-lab research-group research-review" aria-labelledby="st-memory-title">
         <div class="card-head research-memory-head">
           <div><div class="card-title" id="st-memory-title">🧠 研究记忆</div><div class="card-sub">只回看你明确确认的结论 · 相似结构提醒可随时关闭</div></div>
           <label class="memory-switch"><input type="checkbox" id="st-memory-enabled"><span>在新任务中提示相似经验</span></label>
@@ -212,7 +235,7 @@ export function init(container) {
         <p class="hypothesis-boundary" id="st-memory-boundary">不统计交易胜率，不根据收益倒推因果，不会自动修改策略。</p>
       </section>
 
-      <div class="card span-12">
+      <div class="card span-12 research-group research-review">
         <div class="card-head"><div class="card-title">📅 复盘日历</div><div class="card-sub">格子色=当日情绪阶段 · 📔=已写复盘 · 点击任意日期补写</div></div>
         <div class="grid g2">
           <div>
@@ -241,7 +264,7 @@ export function init(container) {
         </div>
       </div>
 
-      <div class="card span-12">
+      <div class="card span-12 research-group research-review">
         <div class="card-head"><div class="card-title">复盘与情绪日记</div><div class="card-sub">我的记忆 · 保存在本机并跨端共享</div></div>
         <div class="grid g2">
           <div class="journal-box">
@@ -260,6 +283,32 @@ export function init(container) {
       </div>
     </div>
   `;
+
+  const viewGrid = container.querySelector('.research-view-grid');
+  const setResearchView = view => {
+    const next = ['tasks', 'review', 'advanced'].includes(view) ? view : 'tasks';
+    viewGrid.dataset.activeView = next;
+    container.querySelectorAll('#st-view-tabs [data-research-view]').forEach(button => {
+      const active = button.dataset.researchView === next;
+      button.classList.toggle('active', active);
+      button.setAttribute('aria-selected', String(active));
+    });
+    localStorage.setItem('dp_research_view_v2', next);
+    requestAnimationFrame(() => window.dispatchEvent(new Event('resize')));
+  };
+  container.querySelector('#st-view-tabs').addEventListener('click', e => {
+    const button = e.target.closest('[data-research-view]');
+    if (button) setResearchView(button.dataset.researchView);
+  });
+  container.querySelector('#st-new-research').addEventListener('click', () => {
+    setResearchView('tasks');
+    container.querySelector('#st-workflow-builder').hidden = false;
+    setResearchWizardStep(container, Number(container.querySelector('#st-workflow-form').dataset.step) || 1);
+    container.querySelector('.workflow-studio')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    setResearchWizardStep(container, Number(container.querySelector('#st-workflow-form').dataset.step) || 1, true);
+  });
+  document.addEventListener('research-view-open', e => setResearchView(e.detail?.view));
+  setResearchView(localStorage.getItem('dp_research_view_v2') || 'tasks');
 
   container.querySelector('#st-matrix').innerHTML = MATRIX.map(m => `
     <div class="pos-cell" data-phase="${m.phase}">
@@ -437,6 +486,32 @@ export function init(container) {
   });
 
   const workflowForm = container.querySelector('#st-workflow-form');
+  setResearchWizardStep(container, 1);
+  const validateWizard = step => {
+    const error = validateResearchStep(workflowDraft(container), step);
+    if (!error) return true;
+    setResearchWizardStep(container, step);
+    container.querySelector('#st-wizard-error').textContent = error.message;
+    container.querySelector(`#${error.field}`)?.focus();
+    return false;
+  };
+  container.querySelector('#st-wizard-next').addEventListener('click', () => {
+    const step = Number(workflowForm.dataset.step);
+    if (validateWizard(step)) setResearchWizardStep(container, step + 1, true);
+  });
+  container.querySelector('#st-wizard-prev').addEventListener('click', () => setResearchWizardStep(container, Number(workflowForm.dataset.step) - 1, true));
+  container.querySelector('#st-wizard-close').addEventListener('click', () => {
+    container.querySelector('#st-workflow-builder').hidden = true;
+    container.querySelector('#st-new-research').focus();
+  });
+  workflowForm.addEventListener('submit', e => e.preventDefault());
+  container.querySelector('#st-research-filters').addEventListener('click', e => {
+    const button = e.target.closest('[data-research-filter]');
+    if (!button) return;
+    researchListFilter = button.dataset.researchFilter;
+    selectedResearchId = '';
+    renderResearchWorkflows(container);
+  });
   container.querySelector('#st-ai-provider-banner').addEventListener('click', e => {
     const button = e.target.closest('[data-open-ai-provider]');
     if (button) document.dispatchEvent(new CustomEvent('ai-provider-open', { detail: { trigger: button } }));
@@ -454,6 +529,12 @@ export function init(container) {
       toast('主动研究建议已按当前记录重新整理');
     } catch (error) { toast(error.message || '研究建议整理失败', 'err'); }
     finally { button.disabled = false; }
+  });
+  container.querySelector('#st-suggestion-toggle').addEventListener('click', e => {
+    researchSuggestionsExpanded = !researchSuggestionsExpanded;
+    e.currentTarget.setAttribute('aria-expanded', String(researchSuggestionsExpanded));
+    e.currentTarget.textContent = researchSuggestionsExpanded ? '收起' : '查看';
+    renderResearchSuggestions(container);
   });
   container.querySelector('#st-suggestion-list').addEventListener('click', e => {
     const button = e.target.closest('[data-suggestion-id]');
@@ -496,9 +577,15 @@ export function init(container) {
     toast('已恢复载入建议前的研究草稿');
   });
   workflowForm.addEventListener('input', e => {
-    if (!e.isTrusted || !activeResearchSuggestion) return;
-    activeResearchSuggestion = null;
-    renderWorkflowOrigin(container, true);
+    if (researchWorkflowPreview) {
+      researchWorkflowPreview = null;
+      renderWorkflowPreview(container);
+      toast('草稿已修改，请重新预览范围与权限');
+    }
+    if (activeResearchSuggestion) {
+      activeResearchSuggestion = null;
+      renderWorkflowOrigin(container, true);
+    }
   });
   const syncWorkflowTargetFields = () => {
     const stock = container.querySelector('#st-wf-target-type').value === 'stock';
@@ -515,6 +602,7 @@ export function init(container) {
   });
   syncWorkflowTargetFields();
   container.querySelector('#st-wf-preview').addEventListener('click', async e => {
+    if (![1, 2, 3].every(validateWizard)) return;
     const button = e.currentTarget;
     button.disabled = true;
     try {
@@ -567,6 +655,8 @@ export function init(container) {
     container.querySelector('#st-wf-suggestion').hidden = true;
     renderWorkflowOrigin(container);
     syncWorkflowTargetFields();
+    container.querySelector('#st-workflow-builder').hidden = true;
+    setResearchWizardStep(container, 1);
   });
   workflowPreviewPanel.addEventListener('change', () => updateWorkflowConfirmState(container));
   workflowPreviewPanel.addEventListener('click', async e => {
@@ -596,6 +686,8 @@ export function init(container) {
       }
       renderWorkflowOrigin(container);
       renderWorkflowPreview(container);
+      container.querySelector('#st-workflow-builder').hidden = true;
+      selectedResearchId = result.created.id;
       renderResearchWorkflows(container);
       bus.dispatchEvent(new CustomEvent('research-workflows', { detail: researchWorkflowData }));
       toast(result.created.kind === 'template' ? '研究模板已创建' : '研究流程已创建；来源尚未执行');
@@ -609,6 +701,15 @@ export function init(container) {
     if (checkbox) checkbox.closest('.workflow-ai-verify')?.querySelector('[data-wf-action="ai_draft_verify"]')?.toggleAttribute('disabled', !checkbox.checked);
   });
   container.querySelector('#st-workflow-list').addEventListener('click', async e => {
+    const open = e.target.closest('[data-research-open]');
+    if (open) { focusResearchWorkflow(container, open.dataset.researchOpen); return; }
+    if (e.target.closest('[data-research-back]')) {
+      const previousId = selectedResearchId;
+      selectedResearchId = '';
+      renderResearchWorkflows(container);
+      [...container.querySelectorAll('[data-research-open]')].find(button => button.dataset.researchOpen === previousId)?.focus();
+      return;
+    }
     const attentionButton = e.target.closest('[data-workflow-attention-action]');
     if (attentionButton && activeWorkflowAttention) {
       const action = attentionButton.dataset.workflowAttentionAction;
@@ -724,6 +825,7 @@ export function init(container) {
       return;
     }
     if (action === 'evidence') {
+      button.closest('.workflow-item')?.querySelector('.research-methods')?.setAttribute('open', '');
       const timeline = button.closest('.workflow-item')?.querySelector('.workflow-evidence-timeline');
       const runDetail = button.closest('.workflow-item')?.querySelector('.workflow-run');
       if (runDetail) runDetail.open = true;
@@ -752,6 +854,7 @@ export function init(container) {
       const journalText = container.querySelector('#st-jtext');
       if (calendarText) calendarText.value = card.reviewDraft;
       if (journalText) journalText.value = card.reviewDraft;
+      setResearchView('review');
       container.querySelector('#st-cal-panel')?.scrollIntoView({ behavior: 'smooth', block: 'center' });
       toast('研究结果已填入复盘草稿；检查并点击保存后才会写入');
       return;
@@ -763,7 +866,7 @@ export function init(container) {
         renderResearchWorkflows(container);
       } catch (error) { toast(error.message || '证据查看回执未保存', 'err'); }
       const timeline = container.querySelector(`[data-workflow-id="${CSS.escape(workflow.id)}"] .workflow-evidence-timeline`);
-      if (timeline) { timeline.open = true; timeline.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' }); }
+      if (timeline) { const methods = timeline.closest('.research-methods'); if (methods) methods.open = true; timeline.open = true; timeline.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' }); }
       return;
     }
     if (action === 'ai_draft_verify') {
@@ -794,6 +897,7 @@ export function init(container) {
         researchWorkflowData = result.workflows; state.researchWorkflows = researchWorkflowData;
         renderResearchWorkflows(container);
       } catch (error) { toast(error.message || '草稿接力回执未保存', 'err'); }
+      setResearchView('review');
       container.querySelector('#st-cal-panel')?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
       toast('AI 内容仅填入未保存草稿；核验后由你决定是否保存');
       return;
@@ -809,6 +913,15 @@ export function init(container) {
       state.researchWorkflows = researchWorkflowData;
       renderResearchWorkflows(container);
       bus.dispatchEvent(new CustomEvent('research-workflows', { detail: researchWorkflowData }));
+      if (action === 'run') {
+        try {
+          const cockpit = await api.researchCockpit();
+          state.cockpit = cockpit;
+          bus.dispatchEvent(new CustomEvent('research-cockpit', { detail: cockpit }));
+        } catch {
+          toast('研究结果已保存；鲸小财状态将在下次同步时更新', 'err', 6000);
+        }
+      }
       const notices = {
         run: '本次证据读取已记录；系统没有自动生成结论', pause: '流程已暂停', resume: '流程已继续',
         watch_check: result.published ? '检查完成：发现实质变化，已写入提醒中心' : '检查完成：没有实质变化，不会打扰你',
@@ -967,9 +1080,36 @@ export function init(container) {
     renderResearchSuggestions(container);
   });
   document.addEventListener('research-suggestion-prepare', e => {
-    if (e.detail?.suggestion && e.detail?.draft) applyPreparedSuggestion(container, e.detail);
+    if (e.detail?.suggestion && e.detail?.draft) {
+      setResearchView('tasks');
+      container.querySelector('#st-workflow-builder').hidden = false;
+      applyPreparedSuggestion(container, e.detail);
+    }
+  });
+  document.addEventListener('research-intent-preview', e => {
+    const draft = e.detail?.draft;
+    const preview = e.detail?.preview;
+    if (!draft || !preview?.ready) {
+      toast('研究预览已经变化，请重新告诉鲸小财你的目标', 'err');
+      return;
+    }
+    setResearchView('tasks');
+    activeResearchSuggestion = null;
+    activeWorkflowOrigin = null;
+    suggestionDraftBackup = null;
+    container.querySelector('#st-workflow-builder').hidden = false;
+    fillSuggestionDraft(container, draft);
+    setResearchWizardStep(container, 3);
+    researchWorkflowPreview = preview;
+    renderWorkflowPreview(container);
+    container.querySelector('#st-workflow-title')?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });
+    container.querySelector('[data-wizard-panel="3"] h3')?.focus({ preventScroll: true });
+    toast(e.detail?.continuousRequested
+      ? '已载入可编辑预览；持续守望仍需创建后另行确认'
+      : '已载入可编辑预览；尚未创建或运行', 'ok');
   });
   document.addEventListener('research-workflow-open', async e => {
+    setResearchView('tasks');
     let target = focusResearchWorkflow(container, e.detail?.workflowId, e.detail?.target);
     if (!target) {
       await refreshResearchWorkflows(container);
@@ -987,6 +1127,7 @@ export function init(container) {
     e.detail?.acknowledge?.(Boolean(target));
   });
   document.addEventListener('research-hypothesis-open', async e => {
+    setResearchView('tasks');
     let target = focusResearchHypothesis(container, e.detail?.hypothesisId);
     if (!target) {
       await refreshHypotheses(container);
@@ -1236,6 +1377,8 @@ function applyPreparedSuggestion(container, result) {
 }
 
 function fillSuggestionDraft(container, draft) {
+  container.querySelector('#st-workflow-builder').hidden = false;
+  setResearchWizardStep(container, 1);
   const value = draft || {};
   const target = value.target || {};
   activeWorkflowTemplate = null;
@@ -1285,20 +1428,34 @@ async function refreshResearchSuggestions(container) {
 function renderResearchSuggestions(container) {
   const root = container.querySelector('#st-suggestion-list');
   const detail = container.querySelector('#st-suggestion-detail');
+  const section = container.querySelector('.research-suggestion-inbox');
   if (!root || !researchSuggestionData) return;
   const summary = researchSuggestionData.summary || {};
-  container.querySelector('#st-suggestion-summary').textContent = `待处理 ${summary.pending || 0} · 已忽略 ${summary.dismissed || 0} · 已转流程 ${summary.accepted || 0}`;
+  container.querySelector('#st-suggestion-summary').textContent = `鲸小财有 ${summary.pending || 0} 条建议`;
   const pending = (researchSuggestionData.items || []).filter(row => row.state === 'pending').slice(0, 5);
   const dismissed = (researchSuggestionData.items || []).filter(row => row.state === 'dismissed').slice(0, 2);
   const accepted = (researchSuggestionData.items || []).filter(row => row.state === 'accepted').slice(0, 3);
   const rows = [...pending, ...accepted, ...dismissed];
+  const layout = container.querySelector('#st-suggestion-layout');
+  const toggle = container.querySelector('#st-suggestion-toggle');
+  if (layout) layout.hidden = !researchSuggestionsExpanded;
+  if (toggle) {
+    toggle.hidden = rows.length === 0;
+    toggle.setAttribute('aria-expanded', String(researchSuggestionsExpanded));
+    toggle.textContent = researchSuggestionsExpanded ? '收起' : '查看';
+  }
+  if (section) section.hidden = rows.length === 0;
   if (!rows.length) {
     root.innerHTML = '<div class="empty compact">暂时没有值得打扰你的研究建议。深脉会继续观察，不会为了显得聪明而凑数。</div>';
     detail.innerHTML = `<div class="empty compact">${esc(researchSuggestionData.boundary || '')}</div>`;
     return;
   }
   root.innerHTML = rows.map(row => `<button type="button" class="research-suggestion-row" data-suggestion-id="${esc(row.id)}" data-state="${esc(row.state)}"><span><em>${esc(row.role || '研究')}</em><time>${row.state === 'accepted' ? '已转为流程' : `${esc(formatHypothesisTime(row.expiresAt))} 前有效`}</time></span><b>${esc(row.title)}</b><small>${esc(row.reason)}</small><i>${esc(row.journey?.label || (row.state === 'dismissed' ? '已忽略 · 可恢复' : '待你决定'))}</i></button>`).join('');
-  renderResearchSuggestionDetail(container, pending[0]?.id || accepted[0]?.id || dismissed[0]?.id);
+  if (researchSuggestionsExpanded) {
+    renderResearchSuggestionDetail(container, pending[0]?.id || accepted[0]?.id || dismissed[0]?.id);
+  } else {
+    detail.innerHTML = '<div class="empty compact">展开后查看建议依据；系统不会自动载入或创建研究。</div>';
+  }
 }
 
 function renderResearchSuggestionDetail(container, suggestionId) {
@@ -1366,6 +1523,8 @@ function renderWorkflowTemplateParameters(container) {
 }
 
 function fillWorkflowDraft(container, workflow, fromTemplate = false) {
+  container.querySelector('#st-workflow-builder').hidden = false;
+  setResearchWizardStep(container, 1);
   const target = workflow.target || {};
   activeWorkflowTemplate = null;
   activeWorkflowOrigin = {
@@ -1624,6 +1783,7 @@ function harnessResearchPrompt(handoff) {
 function renderResearchWorkflows(container) {
   const root = container.querySelector('#st-workflow-list');
   if (!root || !researchWorkflowData) return;
+  const openPanels = new Set([...root.querySelectorAll('details[data-research-panel][open]')].map(el => `${el.closest('[data-workflow-id]')?.dataset.workflowId}:${el.dataset.researchPanel}`));
   const summary = researchWorkflowData.summary || {};
   const dutySummary = researchWorkflowData.aiDutySummary || {};
   const provider = researchWorkflowData.aiDutyProvider || {};
@@ -1635,14 +1795,22 @@ function renderResearchWorkflows(container) {
       ? `<div><b>后台 AI：${esc(provider.model || 'DeepSeek')} 已验证</b><p>${esc(provider.host || '--')} · ${provider.verifiedAt ? `验证于 ${esc(formatHypothesisTime(provider.verifiedAt))}` : '已通过合成结构验证'} · 每条流程仍需单独授权</p></div><button class="btn sm" data-open-ai-provider>管理连接</button>`
       : `<div><b>后台 AI：${provider.configured ? '已保存但尚未验证' : '未连接独立 DeepSeek API'}</b><p>${esc(provider.reason || '当前 Harness 会话不会用于关闭页面后的 AI 值班。')}</p></div><button class="btn sm primary" data-open-ai-provider>${provider.configured ? '完成验证' : '连接并验证'}</button>`;
   }
-  container.querySelector('#st-workflow-summary').innerHTML = `运行 <b>${summary.active || 0}</b> · 待复盘 <b>${summary.review_due || 0}</b> · AI 值班 <b>${dutySummary.active || 0}</b> · 今日调用 <b>${dutySummary.usedToday || 0}/${dutySummary.globalDailyLimit ?? 3}</b>${dutySummary.paused ? ' · <span class="badge amber">全局已暂停</span>' : ''}${dutySummary.tokensToday ? ` · ${Number(dutySummary.tokensToday)} tokens` : ''} · 待核验草稿 <b>${dutySummary.drafts || 0}</b>`;
   const items = researchWorkflowData.items || [];
+  if (selectedResearchId && !items.some(item => item.id === selectedResearchId)) selectedResearchId = '';
+  const filters = [['all', '全部'], ['active', '进行中'], ['review', '待研判 / 复盘'], ['completed', '已完成'], ['templates', '模板与历史']];
+  const count = key => key === 'all' ? items.length : items.filter(item => researchTaskPresentation(item).filter === key).length;
+  container.querySelector('#st-workflow-summary').textContent = `进行中 ${count('active')} · 待研判 / 复盘 ${count('review')} · 已完成 ${count('completed')}`;
+  container.querySelector('#st-research-filters').innerHTML = filters.map(([key, label]) => `<button type="button" class="btn sm ${key === researchListFilter ? 'active' : ''}" data-research-filter="${key}" aria-pressed="${key === researchListFilter}">${label} ${count(key)}</button>`).join('');
+  container.querySelector('#st-research-filters').hidden = Boolean(selectedResearchId);
   if (!items.length) {
     root.innerHTML = '<div class="empty">还没有研究流程。可以从一个具体问题开始，先预览再创建。</div>';
     return;
   }
   const sources = researchWorkflowData.sourceDefinitions || {};
   root.innerHTML = items.map(item => {
+    const presentation = researchTaskPresentation(item);
+    const selected = item.id === selectedResearchId;
+    const visible = selectedResearchId ? selected : researchListFilter === 'all' || presentation.filter === researchListFilter;
     const status = WORKFLOW_STATUS[item.effectiveStatus] || WORKFLOW_STATUS.invalid;
     const target = item.target || {};
     const latest = (item.runs || []).slice(-1)[0];
@@ -1808,19 +1976,19 @@ function renderResearchWorkflows(container) {
       </article>`;
     }).join('');
     const canRun = item.status === 'active';
-    return `<article class="workflow-item" data-status="${esc(item.effectiveStatus)}" data-workflow-id="${esc(item.id)}">
-      <div class="workflow-item-head"><div><span class="badge ${status[1]}">${status[0]}</span><b class="workflow-title" tabindex="-1">${esc(item.title || '未命名流程')}</b></div><time>${item.dueAt ? `复盘 ${esc(formatHypothesisTime(item.dueAt))}` : '无到期时间'}</time></div>
+    return `<article class="workflow-item research-task-item" data-status="${esc(item.effectiveStatus)}" data-workflow-id="${esc(item.id)}" ${visible ? '' : 'hidden'}>
+      <div class="research-task-row" ${selected ? 'hidden' : ''}><div><div class="research-task-meta"><span class="badge ${status[1]}">${esc(presentation.label)}</span><span>${esc(target.name || target.code || '研究对象')}</span><time>${presentation.lastAt ? esc(formatHypothesisTime(presentation.lastAt)) : '尚无读取记录'}</time></div><h3>${esc(item.title || item.question || '未命名研究')}</h3><p>${esc(item.question || '')}</p><small>下一步：${esc(presentation.nextStep)}</small></div><button type="button" class="btn" data-research-open="${esc(item.id)}">查看研究</button></div>
+      <div class="research-task-detail" ${selected ? '' : 'hidden'}>
+      <button type="button" class="btn ghost" data-research-back>← 返回研究列表</button>
+      <div class="workflow-item-head"><div><span class="badge ${status[1]}">${esc(presentation.label)}</span><b class="workflow-title" tabindex="-1">${esc(item.title || '未命名流程')}</b></div><time>${item.dueAt ? `复盘 ${esc(formatHypothesisTime(item.dueAt))}` : '无到期时间'}</time></div>
       <div class="workflow-target"><b>${esc(target.name || target.code || target.type || '研究对象')}</b>${target.code ? `<span>${esc(target.code)}</span>` : ''}<span>${Number(item.reviewDays || 0)} 个工作日</span></div>
       <p>${esc(item.question || '')}</p>
-      <div class="workflow-source-tags">${sourceTags}</div>
-      ${lineageCard}
-      ${watchCard}
-      ${dutyCard}
-      <details class="workflow-run" ${item.effectiveStatus === 'review_due' && latest ? 'open' : ''}><summary>${latest ? `最近执行 ${esc(formatHypothesisTime(latest.ranAt))} · 成功 ${Number(latest.summary?.ok || 0)} / ${Number(latest.summary?.selected || 0)}` : '尚未执行来源读取'}</summary>${runRows ? `<ul>${runRows}</ul>` : '<div class="empty compact">执行后会记录各来源的事实摘要、最终上游和失败原因，但不会自动下结论。</div>'}</details>
+      <p class="research-next-step">下一步：${esc(presentation.nextStep)}</p>
       ${resultCard}
       ${aiDraftCards}
-      ${comparisonCard}
-      ${timelineCard}
+      <details class="research-records" data-research-panel="records"><summary>研究记录 · 读取、AI 草稿与人工核验</summary><ol class="research-record-list">${researchTimeline(item).map(entry => `<li data-kind="${esc(entry.kind)}"><time>${entry.at ? esc(formatHypothesisTime(entry.at)) : '时间未记录'}</time><div><b>${esc(entry.label)}</b><p>${esc(entry.summary || '')}</p></div></li>`).join('') || '<li>尚无记录。查看页面不会自动执行研究。</li>'}</ol><p>这里只显示明确归属于本研究的记录；填入复盘草稿不等于已保存人工结论。</p></details>
+      <details class="research-methods" data-research-panel="methods"><summary>研究方法、服务与原始证据</summary><div class="workflow-source-tags">${sourceTags}</div>${lineageCard}${watchCard}${dutyCard}
+      <details class="workflow-run"><summary>${latest ? `最近执行 ${esc(formatHypothesisTime(latest.ranAt))} · 成功 ${Number(latest.summary?.ok || 0)} / ${Number(latest.summary?.selected || 0)}` : '尚未执行来源读取'}</summary>${runRows ? `<ul>${runRows}</ul>` : '<div class="empty compact">执行后会记录各来源的事实摘要、最终上游和失败原因，但不会自动下结论。</div>'}</details>${comparisonCard}${timelineCard}</details>
       <div class="workflow-item-actions">
         ${canRun ? `<button class="btn sm primary" data-wf-action="run" data-wf-id="${esc(item.id)}">执行一次</button>` : ''}
         ${item.status === 'active' ? `<button class="btn sm" data-wf-action="pause" data-wf-id="${esc(item.id)}">暂停</button>` : ''}
@@ -1831,8 +1999,11 @@ function renderResearchWorkflows(container) {
         ${['active', 'paused'].includes(item.status) ? `<button class="btn sm ghost" data-wf-action="complete" data-wf-id="${esc(item.id)}">标记完成</button>` : ''}
         <button class="btn sm ghost danger" data-wf-action="delete" data-wf-id="${esc(item.id)}">删除</button>
       </div>
+      </div>
     </article>`;
   }).join('');
+  if (!selectedResearchId && !count(researchListFilter)) root.insertAdjacentHTML('beforeend', '<div class="empty compact">这个分类暂时没有研究，可切换“全部”查看其他记录。</div>');
+  root.querySelectorAll('details[data-research-panel]').forEach(el => { el.open = openPanels.has(`${el.closest('[data-workflow-id]')?.dataset.workflowId}:${el.dataset.researchPanel}`); });
   if (activeWorkflowAttention) requestAnimationFrame(() => renderWorkflowAttentionContext(container));
   if (pendingWorkflowFocus) requestAnimationFrame(() => focusResearchWorkflow(container, pendingWorkflowFocus));
 }
@@ -1873,6 +2044,7 @@ function reducedMotion() {
 function revealWorkflowAttentionTarget(target, attentionTarget = {}) {
   if (!target) return;
   const view = attentionTarget?.view;
+  if (['latest_change', 'ai_draft'].includes(view)) target.querySelector('.research-methods')?.setAttribute('open', '');
   const comparison = target.querySelector('.workflow-comparison');
   const comparisonDetails = comparison?.querySelector('details');
   const timeline = target.querySelector('.workflow-evidence-timeline');
@@ -1889,6 +2061,14 @@ function revealWorkflowAttentionTarget(target, attentionTarget = {}) {
     aiDraft.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
     aiDraft.classList.add('workflow-focus');
     setTimeout(() => aiDraft.classList.remove('workflow-focus'), 3200);
+  } else if (view === 'latest_result') {
+    const result = target.querySelector('.workflow-result-card');
+    const run = target.querySelector('.workflow-run');
+    if (!result && run) target.querySelector('.research-methods')?.setAttribute('open', '');
+    if (run) run.open = true;
+    (result || run)?.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'center' });
+    result?.classList.add('workflow-focus');
+    setTimeout(() => result?.classList.remove('workflow-focus'), 3200);
   }
 }
 
@@ -1920,7 +2100,12 @@ function renderWorkflowAttentionContext(container) {
 function focusResearchWorkflow(container, workflowId, attentionTarget = null) {
   const id = String(workflowId || '');
   if (!id) return null;
-  const rows = [...container.querySelectorAll('[data-workflow-id]')];
+  if (selectedResearchId !== id && (researchWorkflowData?.items || []).some(item => item.id === id)) {
+    selectedResearchId = id;
+    pendingWorkflowFocus = '';
+    renderResearchWorkflows(container);
+  }
+  const rows = [...container.querySelectorAll('.workflow-item[data-workflow-id]')];
   const target = rows.find(row => row.dataset.workflowId === id);
   if (!target) {
     pendingWorkflowFocus = id;
@@ -1939,6 +2124,7 @@ function focusResearchHypothesis(container, hypothesisId) {
   const target = [...container.querySelectorAll('.hypothesis-item')]
     .find(row => row.dataset.hypothesisId === String(hypothesisId || ''));
   if (!target) return null;
+  target.closest('details.hypothesis-lab')?.setAttribute('open', '');
   target.classList.add('workflow-focus');
   target.querySelector('.hypothesis-title')?.focus({ preventScroll: true });
   target.scrollIntoView({ behavior: reducedMotion() ? 'auto' : 'smooth', block: 'start' });

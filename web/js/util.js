@@ -63,6 +63,8 @@ export function toast(msg, type = 'ok', ms = 3200) {
   const el = document.createElement('div');
   el.className = 'toast ' + type;
   el.textContent = msg;
+  el.setAttribute('role', type === 'err' ? 'alert' : 'status');
+  el.setAttribute('aria-live', type === 'err' ? 'assertive' : 'polite');
   wrap.appendChild(el);
   setTimeout(() => {
     el.classList.add('out');

@@ -13,7 +13,7 @@ import type { ReactNode } from 'react'
 import { deeppulseMode, setExitReason, deeppulseEnteredAt } from './deeppulse-mode.ts'
 import css from './DeepPulseOverlay.module.css'
 
-const MIN_BACKEND_VERSION = '1.42.3'
+const MIN_BACKEND_VERSION = '2.4.0'
 const BACKEND_URLS = Array.from({ length: 10 }, (_, index) => `http://127.0.0.1:${8971 + index}/`)
 /** 同源发布路径（apps/web/public/deeppulse，随 shell 构建产物分发）。 */
 const SAME_ORIGIN_PATH = '/deeppulse/index.html'
@@ -69,6 +69,8 @@ async function probeBackend(baseUrl: string, signal: AbortSignal): Promise<strin
       && capabilities['chat_answer_freshness'] === 1
       && capabilities['chat_action_plan'] === 1
       && capabilities['chat_action_receipts'] === 1
+      && capabilities['chat_action_reconciliation'] === 1
+      && capabilities['attention_digest_navigation'] === 1
       && capabilities['background_monitor'] === 1
       && capabilities['market_routine'] === 1
       && capabilities['akshare_enrichment'] === 1
@@ -86,6 +88,7 @@ async function probeBackend(baseUrl: string, signal: AbortSignal): Promise<strin
       && capabilities['hypothesis_evidence_candidates'] === 1
       && capabilities['hypothesis_market_control'] === 1
       && capabilities['unified_delivery'] === 1
+      && capabilities['delivery_digest_envelope'] === 1
       && capabilities['desktop_system_notifications'] === 1
       && capabilities['epaper_delivery_receipts'] === 1
       && capabilities['notification_deep_links'] === 1
@@ -97,7 +100,7 @@ async function probeBackend(baseUrl: string, signal: AbortSignal): Promise<strin
       && capabilities['diagnostic_history'] === 1
       && capabilities['diagnostic_issue_template'] === 1
       && capabilities['service_plan_preview'] === 1
-      && capabilities['service_plan_confirm'] === 1
+      && capabilities['service_plan_action'] === 1
       && capabilities['routine_timeline'] === 1
       && capabilities['routine_skip_pause'] === 1
       && capabilities['routine_effectiveness'] === 1
@@ -109,6 +112,9 @@ async function probeBackend(baseUrl: string, signal: AbortSignal): Promise<strin
       && capabilities['research_cockpit'] === 1
       && capabilities['research_priority_controls'] === 1
       && capabilities['research_cockpit_context'] === 1
+      && capabilities['research_result_return'] === 1
+      && capabilities['whale_research_result_context'] === 1
+      && capabilities['whale_research_followup_watch'] === 1
       && capabilities['research_memory'] === 1
       && capabilities['research_memory_controls'] === 1
       && capabilities['research_memory_context'] === 1
@@ -143,6 +149,7 @@ async function probeBackend(baseUrl: string, signal: AbortSignal): Promise<strin
       && capabilities['research_handoff'] === 1
       && capabilities['research_search_handoff'] === 1
       && capabilities['research_journey'] === 1
+      && capabilities['qmt_signal_bridge'] === 1
       && capabilities['epaper_research_workflow'] === 1
       ? baseUrl
       : undefined
@@ -266,6 +273,7 @@ export function normalizeDeepPulseAsk(value: unknown): DeepPulseAsk | undefined 
   const cockpitWatchlist = recordOf(researchCockpitMap['watchlist'])
   const cockpitHypotheses = recordOf(researchCockpitMap['hypotheses'])
   const cockpitMemory = recordOf(researchCockpitMap['researchMemory'])
+  const activeResearchTask = recordOf(raw['activeResearchTask'])
   const researchMemory = recordOf(raw['researchMemory'])
   const researchMemorySummary = recordOf(researchMemory['summary'])
   const researchMemoryPreferences = recordOf(researchMemory['preferences'])
@@ -322,6 +330,91 @@ export function normalizeDeepPulseAsk(value: unknown): DeepPulseAsk | undefined 
     ? researchCockpit['focus'].slice(0, 5).map(sanitizeCockpitItem) : []
   const standaloneCockpitItem = Object.keys(recordOf(raw['researchCockpitItem'])).length
     ? sanitizeCockpitItem(raw['researchCockpitItem']) : null
+  const sanitizeResearchTaskResult = (value: unknown) => {
+    const item = recordOf(value)
+    const target = recordOf(item['target'])
+    const readiness = recordOf(item['readiness'])
+    const summary = recordOf(item['summary'])
+    const technical = recordOf(item['technicalAnalysis'])
+    const contextRef = recordOf(item['contextRef'])
+    const targetRef = recordOf(item['targetRef'])
+    const facts = Array.isArray(item['keyFacts']) ? item['keyFacts'].slice(0, 6).map(value => {
+      const row = recordOf(value)
+      return {
+        sourceId: short(row['sourceId'], 80), title: short(row['title'], 240),
+        detail: short(row['detail'], 500), asOf: short(row['asOf'], 80),
+      }
+    }) : []
+    const movingAverages = Array.isArray(technical['movingAverages'])
+      ? technical['movingAverages'].slice(0, 5).map(value => {
+        const row = recordOf(value)
+        return { period: finite(row['period']), value: finite(row['value']), distancePct: finite(row['distancePct']) }
+      }) : []
+    const referenceLevels = Array.isArray(technical['referenceLevels'])
+      ? technical['referenceLevels'].slice(0, 3).map(value => {
+        const row = recordOf(value)
+        const low = recordOf(row['low'])
+        const high = recordOf(row['high'])
+        return {
+          window: finite(row['window']),
+          low: { value: finite(low['value']), date: short(low['date'], 20) },
+          high: { value: finite(high['value']), date: short(high['date'], 20) },
+        }
+      }) : []
+    const volume = recordOf(technical['volume'])
+    const macd = recordOf(technical['macd'])
+    const bollinger = recordOf(technical['bollinger'])
+    return Object.keys(item).length ? {
+      modelVersion: short(item['modelVersion'], 80), type: short(item['type'], 50),
+      taskKey: short(item['taskKey'], 200), workflowId: short(item['workflowId'], 180),
+      runId: short(item['runId'], 180), resultFingerprint: short(item['resultFingerprint'], 180),
+      title: short(item['title'], 180), question: short(item['question'], 800),
+      target: { type: short(target['type'], 30), code: short(target['code'], 20), name: short(target['name'], 100) },
+      dataAsOf: short(item['dataAsOf'], 80),
+      readiness: {
+        status: short(readiness['status'], 40), label: short(readiness['label'], 80),
+        headline: short(readiness['headline'], 240), summary: short(readiness['summary'], 600),
+      },
+      summary: {
+        selectedSources: finite(summary['selectedSources']), usableSources: finite(summary['usableSources']),
+        degradedSources: finite(summary['degradedSources']), evidenceItems: finite(summary['evidenceItems']),
+        staleItems: finite(summary['staleItems']), gapCount: finite(summary['gapCount']),
+        sameUpstreamGroups: finite(summary['sameUpstreamGroups']),
+      },
+      keyFacts: facts,
+      technicalAnalysis: {
+        modelVersion: short(technical['modelVersion'], 80), status: short(technical['status'], 40),
+        sourceId: short(technical['sourceId'], 80), observations: finite(technical['observations']),
+        asOf: short(technical['asOf'], 40), lastClose: finite(technical['lastClose']),
+        movingAverages, volume: {
+          latest: finite(volume['latest']), average5: finite(volume['average5']),
+          average20: finite(volume['average20']), ratioToAverage20: finite(volume['ratioToAverage20']),
+        }, rsi14: finite(technical['rsi14']),
+        atr14: finite(technical['atr14']), atrPct: finite(technical['atrPct']),
+        macd: { dif: finite(macd['dif']), dea: finite(macd['dea']), histogram: finite(macd['histogram']) },
+        bollinger: {
+          period: finite(bollinger['period']), middle: finite(bollinger['middle']),
+          upper: finite(bollinger['upper']), lower: finite(bollinger['lower']),
+        },
+        referenceLevels, boundary: short(technical['boundary'], 300),
+      },
+      limitations: uniqueStrings(item['limitations'], 6, 300),
+      nextChecks: uniqueStrings(item['nextChecks'], 5, 300),
+      reviewState: short(item['reviewState'], 40), factsRequireReview: item['factsRequireReview'] === true,
+      automaticConclusion: false, automaticCompletion: false, automaticTradingAction: false,
+      contextRef: {
+        type: short(contextRef['type'], 50), workflowId: short(contextRef['workflowId'], 180),
+        runId: short(contextRef['runId'], 180), resultFingerprint: short(contextRef['resultFingerprint'], 180),
+      },
+      targetRef: {
+        page: short(targetRef['page'], 40), entityType: short(targetRef['entityType'], 60),
+        entityId: short(targetRef['entityId'], 180), runId: short(targetRef['runId'], 180),
+        view: short(targetRef['view'], 60),
+      },
+      boundary: short(item['boundary'], 400),
+    } : null
+  }
+  const sanitizedActiveResearchTask = sanitizeResearchTaskResult(activeResearchTask)
   const sanitizeResearchMemory = (value: unknown) => {
     const item = recordOf(value)
     const watchlist = Array.isArray(item['watchlist']) ? item['watchlist'].slice(0, 12).map(value => {
@@ -1135,6 +1228,7 @@ export function normalizeDeepPulseAsk(value: unknown): DeepPulseAsk | undefined 
         automaticTradingActions: researchCockpit['automaticTradingActions'] === true,
       } : null,
       researchCockpitItem: standaloneCockpitItem,
+      activeResearchTask: sanitizedActiveResearchTask,
       researchMemory: Object.keys(researchMemory).length ? {
         modelVersion: short(researchMemory['modelVersion'], 60),
         preferences: { enabled: researchMemoryPreferences['enabled'] !== false },
@@ -1315,6 +1409,7 @@ export function completedHarnessReply(
   snapshot: SessionSnapshotLike,
   promptText: string,
   afterSeq: number,
+  requireTurnEnd = false,
 ): HarnessReplyState {
   if (snapshot.removed) return { status: 'error', error: '当前会话已被移除' }
   const nodes = (Array.isArray(snapshot.nodes) ? snapshot.nodes : [])
@@ -1347,9 +1442,11 @@ export function completedHarnessReply(
   if (assistants.some(node => node['interrupted'] === true)) {
     return { status: 'error', error: 'DeepSeek 生成已被中止' }
   }
-  const reply = assistants.map(assistantText).filter(Boolean).join('\n\n').trim().slice(0, MAX_GENERATED_REPLY)
+  const rawReply = assistants.map(assistantText).filter(Boolean).join('\n\n').trim()
+  if (requireTurnEnd && rawReply.length > MAX_GENERATED_REPLY) return { status: 'error', error: '本次解释超出回填上限，请打开对应 Harness 会话查看。' }
+  const reply = rawReply.slice(0, MAX_GENERATED_REPLY)
   const completedFill = completedFillBody(reply)
-  if (completedFill !== undefined) return { status: 'complete', reply: completedFill }
+  if (!requireTurnEnd && completedFill !== undefined) return { status: 'complete', reply: completedFill }
   if (!(snapshot.turnEnds instanceof Map) || !snapshot.turnEnds.has(turn)) return { status: 'pending' }
   return reply
     ? { status: 'complete', reply }
@@ -1386,6 +1483,7 @@ export function formatDeepPulsePrompt(ask: DeepPulseAsk): string {
     '15. akshareResearch 是用户按数据包选择并按需生成的研究增强背景；只能使用 selection 中已授权的数据包。必须检查每项 asOf、status、source.interface、source.independentGroup 和 interfaceHealth；陈旧、缺失或接口失败的数据不得描述为当前事实，最终上游相同的指标不能算独立互证。这些指标不参与情绪温度、仓位区间、提醒或交易触发。',
     '16. researchWorkflows 是用户预览并明确授权后的研究计划；通常你只能解释、拆解或建议下一步，不得改变来源范围、权限、提醒和值守状态，也不得触发交易。只有当 context.intent=continue-research-with-tools 且存在 researchHandoff 时，才允许按其中列出的 tasks 使用公开网页搜索、打开和只读分析工具补证；不得扩大对象或任务范围，不得登录、写入外部系统、变更深脉状态或执行交易，并必须返回可直接打开的来源链接和资料日期。latestRun 只代表最近一次按授权范围收集到的候选证据；resultCard 是事实、血缘、陈旧项和缺口的清单，不是自动结论。templateSpec 只允许复用方法，新标的必须重新预览，不继承旧运行或结论；runComparison 只比较两次收集的数量、状态和陈旧度，不代表研究假设增强或减弱。lineage 只记录研究方法版本及来源，evidenceTimeline 只记录观察时点、数据时点和上游；watch 只表示用户逐流程授权后的值守状态和已保存事实变化，你不得开启、暂停、恢复或扩展值守，也不得把变化解释为利好利空。',
     '17. researchSuggestions 只由用户自选、已保存假设和明确数据缺口生成，是可编辑研究草稿建议，不是目标推断、机会排名或行情预测。journey 只记录用户明确触发的载入、预览、创建与运行阶段，不代表模型采纳或结论成立。你可以解释依据、阶段和缺口，但不得替用户载入、忽略、恢复、授权、创建或运行流程；dismissed、accepted、expired 项不得当作当前待办。',
+    '18. activeResearchTask 是用户本次明确运行后返回鲸小财的只读研究结果摘要。必须以 workflowId、runId 和 resultFingerprint 识别这一次运行；来源读取完成只表示事实底稿可用，不代表研究问题成立。可以围绕 keyFacts、technicalAnalysis、limitations 和 nextChecks 回答追问，但不得改写已保存结果、补造缺失证据、自动完成流程或触发交易。',
   ].join('\n')
 }
 
@@ -1427,6 +1525,7 @@ function waitForHarnessReply(
   promptText: string,
   afterSeq: number,
   timeoutMs = GENERATION_TIMEOUT_MS,
+  requireTurnEnd = false,
 ): { promise: Promise<{ ok: boolean; reply?: string; error?: string }>; cancel(): void } {
   let stop = (): void => {}
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -1441,7 +1540,7 @@ function waitForHarnessReply(
   }
   const check = (): void => {
     try {
-      const state = completedHarnessReply(face.getSnapshot(), promptText, afterSeq)
+      const state = completedHarnessReply(face.getSnapshot(), promptText, afterSeq, requireTurnEnd)
       if (state.status === 'complete') finish({ ok: true, reply: state.reply })
       else if (state.status === 'error') finish({ ok: false, error: state.error })
     } catch (error) {
@@ -1455,6 +1554,129 @@ function waitForHarnessReply(
     check()
   })
   return { promise, cancel: () => { finish({ ok: false, error: '生成请求未被当前会话接收' }) } }
+}
+
+type ChanReply = { ok: boolean; reply?: string; error?: string; sessionId?: string; model?: string }
+interface ChanSessionsLike extends SessionsLike {
+  list: { getSnapshot(): { current?: string; byId: Record<string, { agentPreset?: string }> } }
+  create(opts: { agentPreset: string; sessionId: string }): Promise<string>
+  prepare(id: string): Promise<void>
+  open(id: string): void
+  binding(id: string): { session: SessionFaceLike & { rename(title: string): Promise<unknown> } } | undefined
+}
+interface ChanConnectionLike {
+  api: {
+    agentPresets: { list(value: Record<string, never>): Promise<{ result: { ok: boolean; value?: { presets: Array<{ id: string; broken?: unknown }> } } }> }
+    sessions: { models(value: { sessionId: string }): Promise<{ result: { ok: boolean; value?: { current: { provider: string; model: string }; routable: boolean } } }> }
+  }
+}
+
+/** One-frame Chan bridge: new tool-free sessions, no current-session prompt or automatic retry.
+ * @param ctx - Harness client services.
+ * @returns read-only status, explicit generation, owned-session navigation and observer disposal.
+ */
+export function createChanHarnessController(ctx: Context) {
+  const receipts = new Map<string, { identity: string; promise: Promise<ChanReply> }>()
+  const owned = new Set<string>(), waiters = new Set<{ cancel(): void }>()
+  let busy = false, disposed = false
+  const services = () => ({
+    sessions: ctx.get('sessions') as ChanSessionsLike | undefined,
+    connection: ctx.get('connection') as ChanConnectionLike | undefined,
+  })
+  const status = async () => {
+    const { sessions, connection } = services()
+    if (disposed || !sessions?.create || !sessions.prepare || !connection?.api.agentPresets) {
+      return { ready: false, revision: 'chan-harness-v2', error: 'Harness 缺少隔离会话能力，请同步更新。' }
+    }
+    try {
+      const { result } = await connection.api.agentPresets.list({})
+      const exists = result.ok && result.value?.presets.some(item => item.id === 'deeppulse-chan' && !item.broken)
+      return { ready: Boolean(exists), revision: 'chan-harness-v2',
+        error: exists ? '' : 'Harness 未发现缠论专用会话配置，请同步更新。' }
+    } catch {
+      return { ready: false, revision: 'chan-harness-v2', error: '无法读取 Harness 会话配置。未调用模型。' }
+    }
+  }
+  const generate = (value: unknown, progress: (value: { sessionId: string; model: string }) => void = () => {}): Promise<ChanReply> => {
+    const data = recordOf(value)
+    const id = data['requestId'], prompt = data['prompt'], snapshotId = data['snapshotId']
+    if (disposed || data['type'] !== 'dp-chan-generate' || data['version'] !== 1 || data['confirmed'] !== true
+      || Object.keys(data).sort().join(',') !== 'confirmed,prompt,requestId,snapshotId,type,version'
+      || typeof id !== 'string' || !/^[A-Za-z0-9_-]{16,100}$/.test(id)
+      || typeof prompt !== 'string' || !prompt.trim() || new TextEncoder().encode(prompt).length > 64000
+      || typeof snapshotId !== 'string' || !/^[a-f0-9]{64}$/.test(snapshotId)) {
+      return Promise.resolve({ ok: false, error: '缠论解释请求无效，未创建会话。' })
+    }
+    const identity = snapshotId + ':' + prompt
+    const previous = receipts.get(id)
+    if (previous) return previous.identity === identity ? previous.promise
+      : Promise.resolve({ ok: false, error: '请求标识已用于另一份快照，未追加调用。' })
+    if (busy || receipts.size >= 64) return Promise.resolve({ ok: false, error: '已有解释正在处理或本页请求过多，未追加调用。' })
+    busy = true
+    const promise = (async (): Promise<ChanReply> => {
+      let sessionId: string | undefined, model = 'Harness'
+      let waiter: ReturnType<typeof waitForHarnessReply> | undefined
+      try {
+        if (!(await status()).ready || disposed) return { ok: false, error: 'Harness 专用解释会话尚未就绪，未调用模型。' }
+        const { sessions, connection } = services()
+        if (!sessions || !connection) return { ok: false, error: 'Harness 连接已断开，未调用模型。' }
+        sessionId = await sessions.create({ agentPreset: 'deeppulse-chan', sessionId: 'dp-chan-' + id })
+        owned.add(sessionId)
+        try { progress({ sessionId, model }) } catch { /* A closed iframe must not repeat a created request. */ }
+        if (sessions.list.getSnapshot().byId?.[sessionId]?.agentPreset !== 'deeppulse-chan') {
+          return { ok: false, sessionId, model, error: '新会话未确认使用缠论专用配置，未调用模型。' }
+        }
+        await sessions.prepare(sessionId)
+        if (disposed) return { ok: false, sessionId, model, error: '工作台已关闭，尚未发送模型请求。' }
+        const face = sessions.binding(sessionId)?.session
+        if (!face || face.getSnapshot().nodes?.some(node => ['user', 'assistant'].includes(String(recordOf(node)['kind'])))) {
+          return { ok: false, sessionId, model, error: '专用会话不是空白状态，未发送快照。' }
+        }
+        const renamed = recordOf(await face.rename('深脉 · 缠论快照解释'))
+        if (renamed['ok'] !== true) return { ok: false, sessionId, model, error: '无法固定解释会话标题，未调用模型。' }
+        const selection = await connection.api.sessions.models({ sessionId })
+        const selected = selection.result.value
+        if (!selection.result.ok || !selected?.routable) return { ok: false, sessionId, model, error: 'Harness 的模型尚不可用，请检查 Harness 设置。' }
+        model = selected.current.provider + ':' + selected.current.model
+        try { progress({ sessionId, model }) } catch { /* Navigation cannot initiate another invocation. */ }
+        if (disposed) return { ok: false, sessionId, model, error: '工作台已关闭，尚未发送模型请求。' }
+        if (sessions.list.getSnapshot().byId?.[sessionId]?.agentPreset !== 'deeppulse-chan') {
+          return { ok: false, sessionId, model, error: '会话配置已变化，未发送快照。' }
+        }
+        waiter = waitForHarnessReply(face, prompt, harnessSnapshotCursor(face.getSnapshot()), GENERATION_TIMEOUT_MS, true)
+        waiters.add(waiter)
+        const accepted = recordOf(await face.prompt([{ type: 'text', text: prompt }], 'queue'))
+        if (accepted['ok'] !== true) return { ok: false, sessionId, model, error: 'Harness 未确认接收快照，不会自动重试。' }
+        const reply = await waiter.promise
+        return reply.ok ? { ...reply, sessionId, model }
+          : { ok: false, sessionId, model, error: '未取得完整解释，请打开对应 Harness 会话核对；不会自动重试。' }
+      } catch {
+        return { ok: false, ...(sessionId === undefined ? {} : { sessionId }), model,
+          error: 'Harness 解释未完成；已有会话可能仍在运行，请先核对，不会自动重试。' }
+      } finally {
+        if (waiter) { waiter.cancel(); waiters.delete(waiter) }
+        busy = false
+      }
+    })()
+    receipts.set(id, { identity, promise })
+    return promise
+  }
+  return { status, generate,
+    open(sessionId: unknown): boolean {
+      if (disposed || typeof sessionId !== 'string' || !owned.has(sessionId)) return false
+      try {
+        const sessions = services().sessions
+        if (!sessions || typeof sessions.open !== 'function') return false
+        sessions.open(sessionId)
+        return true
+      } catch { return false }
+    },
+    dispose(): void {
+      disposed = true
+      for (const waiter of waiters) waiter.cancel()
+      waiters.clear()
+    },
+  }
 }
 
 async function generateHarness(
@@ -1504,6 +1726,17 @@ function deeppulseTargetOf(href: string): { url: string; hash: string } | undefi
 
 /** 深链 hash → 工作台导航指令（免刷新导航） */
 const PAGE_KEYS = ['overview', 'emotion', 'market', 'ladder', 'watch', 'strategy', 'epaper', 'datasrc', 'about'];
+const V2_ROUTE_PAGES: Record<string, string> = {
+  today: 'overview',
+  'market/emotion': 'emotion',
+  'market/structure': 'ladder',
+  'market/quote': 'market',
+  focus: 'watch',
+  research: 'strategy',
+  'settings/data': 'datasrc',
+  'settings/display': 'epaper',
+  'settings/about': 'about',
+};
 
 type DeepPulseNavTarget = {
   page?: string; code?: string; attentionId?: string;
@@ -1512,11 +1745,12 @@ type DeepPulseNavTarget = {
 
 const TARGET_ENTITY_TYPES = new Set([
   'attention', 'research_workflow', 'research_hypothesis', 'research_suggestion',
-  'security', 'data_component', 'service_recommendation', 'review_day',
+  'security', 'data_component', 'service_recommendation', 'review_day', 'attention_digest',
 ]);
 const TARGET_VIEWS = new Set([
   'evidence', 'latest_change', 'latest_result', 'review', 'detail', 'diagnostics',
   'service_manager', 'calendar', 'alert', 'context',
+  'attention_center',
 ]);
 const safeTargetId = (value: string | null, maximum = 180): string | undefined => {
   const clean = (value ?? '').trim().slice(0, maximum);
@@ -1525,6 +1759,7 @@ const safeTargetId = (value: string | null, maximum = 180): string | undefined =
 
 export function navOfHash(hash: string): DeepPulseNavTarget | undefined {
   const h = hash.replace(/^#\/?/, '').trim();
+  if (V2_ROUTE_PAGES[h]) return { page: V2_ROUTE_PAGES[h] };
   if (PAGE_KEYS.includes(h)) return { page: h };
   if (/^\d{6}$/.test(h)) return { code: h };
   const attention = h.match(/^attention\/([^?]+)(?:\?(.*))?$/i);
@@ -1565,6 +1800,13 @@ export function DeepPulseView({ ctx }: DeepPulseViewProps): ReactNode {
   const [backendUrl, setBackendUrl] = useState<string | null>()
   const [ready, setReady] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  const [connectionFailures, setConnectionFailures] = useState(0)
+  // Once mounted, keep this workbench identity. A health timeout must not
+  // destroy the iframe (and the user's chart cutoff or unsaved draft).
+  const connectedBackend = useRef<string>()
+  // The query parameter only seeds the initial document. Subsequent theme
+  // changes travel over dp-theme; changing src would reload the same iframe.
+  const initialTheme = useRef(document.body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light')
   const frameRef = useRef<HTMLIFrameElement>(null)
   const pendingNav = useRef<DeepPulseNavTarget | null>(null)
 
@@ -1589,10 +1831,24 @@ export function DeepPulseView({ ctx }: DeepPulseViewProps): ReactNode {
     let controller: AbortController | undefined
     const probe = (): void => {
       controller?.abort()
-      controller = new AbortController()
-      const timer = setTimeout(() => controller?.abort(), 4000)
-      void discoverBackend(controller.signal)
-        .then(found => { if (alive) setBackendUrl(found ?? null) })
+      const current = new AbortController()
+      controller = current
+      const timer = setTimeout(() => current.abort(), 4000)
+      const check = connectedBackend.current
+        ? probeBackend(connectedBackend.current, current.signal)
+        : discoverBackend(current.signal)
+      void check
+        .then(found => {
+          if (!alive || controller !== current) return
+          if (found) {
+            connectedBackend.current = found
+            setBackendUrl(found)
+            setConnectionFailures(0)
+          } else {
+            setConnectionFailures(count => count + 1)
+            if (!connectedBackend.current) setBackendUrl(null)
+          }
+        })
         .finally(() => clearTimeout(timer))
     }
     probe()
@@ -1626,13 +1882,46 @@ export function DeepPulseView({ ctx }: DeepPulseViewProps): ReactNode {
   // 严格来源校验：只接受工作台 iframe 发来的消息——同源的其他 iframe
   // （如会话里的 HTML 预览）发出的同形消息一律拦截并记录。
   useEffect(() => {
+    const chan = createChanHarnessController(ctx)
+    let active = true
     const onMessage = (e: MessageEvent): void => {
       const d = recordOf(e.data)
-      if (d.type !== 'dp-exit' && d.type !== 'dp-ask' && d.type !== 'dp-generate') return
+      const chanMessage = ['dp-chan-status', 'dp-chan-generate', 'dp-chan-open'].includes(String(d.type))
+      if (!chanMessage && d.type !== 'dp-exit' && d.type !== 'dp-ask' && d.type !== 'dp-generate') return
       const fw = frameRef.current?.contentWindow ?? null
       if (fw === null || e.source !== fw) {
         // 拦截：来源不是深脉工作台 iframe 的消息，绝不触发切回
         setExitReason(`已拦截来源不明的返回指令（origin: ${e.origin || '未知'}）`)
+        return
+      }
+      if (chanMessage) {
+        const frameOrigin = new URL(frameRef.current?.src || SAME_ORIGIN_PATH, window.location.href).origin
+        if (e.origin !== frameOrigin || d.version !== 1) return
+        const replyChan = (message: unknown): void => {
+          try {
+            if (!active || frameRef.current?.contentWindow !== fw
+              || new URL(frameRef.current.src, window.location.href).origin !== frameOrigin) return
+            fw.postMessage(message, frameOrigin)
+          } catch { /* Closed or navigated iframe: keep the receipt; never retry generation. */ }
+        }
+        if (d.type === 'dp-chan-open') {
+          if (chan.open(d.sessionId)) deeppulseMode.set('conversation')
+          return
+        }
+        if (typeof d.requestId !== 'string' || !/^[A-Za-z0-9_-]{16,100}$/.test(d.requestId)) return
+        if (d.type === 'dp-chan-status') {
+          void chan.status().then(result => replyChan({
+            type: 'dp-chan-status-result', version: 1, requestId: d.requestId, ...result,
+          })).catch(() => replyChan({ type: 'dp-chan-status-result', version: 1, requestId: d.requestId,
+            ready: false, revision: 'chan-harness-v2', error: '无法确认 Harness 状态。未调用模型。' }))
+        } else {
+          void chan.generate(d, progress => replyChan({
+            type: 'dp-chan-progress', version: 1, requestId: d.requestId, snapshotId: d.snapshotId, ...progress,
+          })).then(result => replyChan({
+            type: 'dp-chan-generate-result', version: 1, requestId: d.requestId, snapshotId: d.snapshotId, ...result,
+          })).catch(() => replyChan({ type: 'dp-chan-generate-result', version: 1, requestId: d.requestId,
+            snapshotId: d.snapshotId, ok: false, error: 'Harness 未完整回填；不会自动重试。' }))
+        }
         return
       }
       // 进入保护：进入工作台 800ms 内的消息视为过渡噪声，忽略
@@ -1672,7 +1961,7 @@ export function DeepPulseView({ ctx }: DeepPulseViewProps): ReactNode {
       }
     }
     window.addEventListener('message', onMessage)
-    return () => { window.removeEventListener('message', onMessage) }
+    return () => { active = false; window.removeEventListener('message', onMessage); chan.dispose() }
   }, [ctx])
 
   // 会话 → 工作台：拦截深脉深链点击，转入工作台对应页面（免刷新导航）
@@ -1701,9 +1990,8 @@ export function DeepPulseView({ ctx }: DeepPulseViewProps): ReactNode {
     return () => document.removeEventListener('click', onClick, true)
   }, [ready])
 
-  const themeParam = document.body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light'
   const online = backendUrl === undefined ? null : backendUrl !== null
-  const src = frameSource(sameOrigin, backendUrl) + '?theme=' + themeParam
+  const src = frameSource(sameOrigin, backendUrl) + '?theme=' + initialTheme.current
 
   return (
     <div className={css.overlay} role="dialog" aria-label="深脉 DeepPulse 金融工作台">
@@ -1720,13 +2008,20 @@ export function DeepPulseView({ ctx }: DeepPulseViewProps): ReactNode {
           <button type="button" className={css.barBtn} onClick={() => deeppulseMode.set('conversation')} aria-label="返回会话">✕</button>
         </div>
       </div>
+      {connectionFailures > 0 && connectedBackend.current && (
+        <div role="status" style={{ padding: '8px 16px', background: 'var(--dsr-bg)', color: 'var(--dsr-text-1)', borderBottom: '1px solid currentColor', fontSize: 13 }}>
+          {connectionFailures < 3 ? '连接暂不稳定' : '暂时无法连接数据服务'}
+          {' · 已保留当前页面，数据可能未更新。'}
+          <button type="button" className={css.retry} onClick={() => setAttempt(a => a + 1)}>重新检测</button>
+        </div>
+      )}
       <div className={css.frameWrap}>
         {online === false
           ? (
             <div className={css.offline}>
-              <div className={css.offlineTitle}>工作台数据服务未运行</div>
+              <div className={css.offlineTitle}>暂未连接到兼容的数据服务</div>
               <div className={css.offlineDesc}>
-                请先启动「深脉」数据服务（桌面「深脉 · 独立窗口」或工作台目录运行 python server.py），然后点击重试。
+                可能是服务尚未启动、连接超时或版本不兼容。请确认深脉已启动后重试；短暂连接失败不代表服务已退出。
               </div>
               <button type="button" className={css.retry} onClick={() => setAttempt(a => a + 1)}>重试连接</button>
             </div>

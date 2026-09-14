@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "context": {
+    "code": "DEMO001",
+    "name": "合成样本（非真实证券）",
+    "period": "日K",
+    "adjustment": "前复权",
+    "firstDate": "2026-08-21",
+    "evaluatedDate": "2026-08-25",
+    "excludedLastDate": "2026-08-26",
+    "replay": true,
+    "engine": "local",
+    "profile": "local",
+    "version": "snapshot-test",
+    "mode": "segments"
+  },
+  "bars": [
+    {
+      "date": "2026-08-21",
+      "open": 60,
+      "high": 62,
+      "low": 59,
+      "close": 61
+    },
+    {
+      "date": "2026-08-24",
+      "open": 61,
+      "high": 63,
+      "low": 60,
+      "close": 62
+    },
+    {
+      "date": "2026-08-25",
+      "open": 62,
+      "high": 64,
+      "low": 61,
+      "close": 63
+    }
+  ],
+  "layers": {
+    "fractals": [],
+    "strokes": [],
+    "segments": [],
+    "zones": []
+  }
+}

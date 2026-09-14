@@ -1,5 +1,6 @@
 import os
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime
@@ -113,6 +114,27 @@ class RoutineTrialTests(unittest.TestCase):
             server.save_routine_config(
                 {'tasks': {'pre_market': True}}, allow_new_enable=False)
         self.assertFalse(server.load_routine_config()['enabled'])
+
+    def test_confirm_does_not_hold_profile_lock_during_calendar_lookup(self):
+        trial = self._trial('pre_market')
+
+        def assert_lock_released(*args, **kwargs):
+            acquired = threading.Event()
+
+            def probe():
+                with server._profile_lock:
+                    acquired.set()
+
+            worker = threading.Thread(target=probe)
+            worker.start()
+            worker.join(timeout=0.5)
+            self.assertTrue(acquired.is_set(), 'calendar lookup ran while profile lock was held')
+            return None
+
+        with patch.object(server, 'next_routine_service', side_effect=assert_lock_released):
+            result = server.confirm_routine_trial(
+                trial['trialId'], trial['profileRevision'], confirmed=True)
+        self.assertEqual(result['authorizationReceipt']['routineKind'], 'pre_market')
 
 
 if __name__ == '__main__':

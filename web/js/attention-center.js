@@ -1,12 +1,12 @@
 /* 深脉 DeepPulse — 统一提醒中心与注意力调度 */
 
-import { attentionDecision, digestMessage, makeAttentionItem, nextMorning } from './attention.js?v=1.42.3';
-import { api } from './api.js?v=1.42.8';
+import { attentionDecision, makeAttentionItem, nextMorning } from './attention.js?v=2.5.14';
+import { api } from './api.js?v=2.5.14';
 import {
   attentionLearningContext, bus, loadAttentionInbox, loadAttentionPreferences,
   pushAttentionItem, resetAttentionLearning, saveAttentionPreferences, syncProfile,
-} from './store.js?v=1.42.3';
-import { esc, toast } from './util.js?v=1.42.3';
+} from './store.js?v=2.5.14';
+import { esc, toast } from './util.js?v=2.5.14';
 
 let navigate = async () => false;
 let digestTimer = null;
@@ -16,6 +16,7 @@ let deliverySnapshot = { channels: {}, recent: [] };
 let triageSnapshot = null;
 let triageRequest = null;
 const relevanceDrafts = new Map();
+const expandedDigestIds = new Set();
 const $ = selector => document.querySelector(selector);
 const KIND_LABELS = { phase: '情绪阶段', move: '盘中异动', price: '价格条件', routine: '主动日程', event: '事件影响', hypothesis_review: '假设复盘', research_watch: '研究值守', research_workflow_review: '研究流程复盘', system: '系统更新' };
 const FEEDBACK_LABELS = { helpful: '有用', too_frequent: '少一点', irrelevant: '不相关' };
@@ -33,12 +34,28 @@ function timeLabel(timestamp) {
   return date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
+function readableText(value) {
+  const text = String(value || '').trim();
+  return !!text && !text.includes('\ufffd') && (text.match(/\?/g) || []).length < Math.max(3, Math.floor(text.length * .12));
+}
+
+function safeFallbackItem(item) {
+  const row = { ...item };
+  const bad = ['title', 'detail', 'reason'].filter(key => String(row[key] || '').trim() && !readableText(row[key]));
+  if (!bad.length) return { ...row, displayState: 'readable', actionable: true };
+  if (bad.includes('title')) row.title = '一条历史提醒需要整理';
+  if (bad.includes('detail')) row.detail = '原始说明无法正确解码。可核对现有来源和时间，或将其标记为已处理。';
+  if (bad.includes('reason')) row.reason = '历史文本异常；系统没有猜测或补写原始含义';
+  return { ...row, displayState: 'legacy_unreadable', actionable: false };
+}
+
 function deliveryTrace(itemId) {
   const labels = { desktop: 'Windows', epaper: '墨水屏' };
   const statusLabels = { queued: '等待重试', claimed: '发送中', delivered: '已送达', failed: '失败', dismissed: '已忽略' };
   const latest = new Map();
   (deliverySnapshot.recent || []).forEach(row => {
-    if (row?.itemId === itemId && !latest.has(row.channel)) latest.set(row.channel, row);
+    const matches = String(itemId) === String(row?.itemId || row?.batchId || '');
+    if (matches && !latest.has(row.channel)) latest.set(row.channel, row);
   });
   if (!latest.size) return '';
   return `<div class="attention-delivery-trace" aria-label="终端送达记录">${[...latest.values()].map(row => {
@@ -46,17 +63,63 @@ function deliveryTrace(itemId) {
     const failed = row.status === 'failed';
     return `<div class="attention-delivery-chip ${esc(row.status || '')}">
       <span>${esc(labels[row.channel] || row.channel)} · ${esc(statusLabels[row.status] || row.status || '未知')}${when ? ` · ${timeLabel(when)}` : ''}${Number(row.attempts) > 1 ? ` · 第 ${Number(row.attempts)} 次` : ''}</span>
-      ${failed ? `<button class="attention-retry" data-delivery-retry="${esc(row.channel)}" title="重新排队投递">重试</button>` : ''}
+      ${failed ? `<button class="attention-retry" data-delivery-retry="${esc(row.channel)}" data-delivery-item="${esc(row.itemId)}" title="重新排队投递">重试${row.kind === 'digest' ? '本摘要' : ''}</button>` : ''}
       ${failed && row.error ? `<small>${esc(row.error)}</small>` : ''}
     </div>`;
   }).join('')}</div>`;
 }
 
+function digestBatches() {
+  const batches = new Map();
+  (deliverySnapshot.recent || []).forEach(row => {
+    if (row?.kind !== 'digest') return;
+    const id = String(row.batchId || row.itemId || '');
+    if (!id) return;
+    const current = batches.get(id) || { ...row, id, receipts: [] };
+    current.receipts.push(row);
+    if ((Number(row.windowEnd) || 0) > (Number(current.windowEnd) || 0)) Object.assign(current, row, { id });
+    batches.set(id, current);
+  });
+  return [...batches.values()].sort((a, b) => Number(b.windowEnd || b.claimedAt || 0) - Number(a.windowEnd || a.claimedAt || 0)).slice(0, 12);
+}
+
+function digestCard(batch, groups) {
+  const memberIds = Array.isArray(batch.memberIds) ? batch.memberIds.map(String) : [];
+  const rawItems = new Map(loadAttentionInbox().map(item => [String(item?.id || ''), item]));
+  const groupFor = memberId => groups.find(group => String(group.id) === memberId
+    || (group.memberIds || []).map(String).includes(memberId));
+  const resolved = memberIds.map(memberId => ({ memberId, group: groupFor(memberId), raw: rawItems.get(memberId) }));
+  const activeCount = resolved.filter(row => row.group && row.group.actionable !== false && !isExpired(row.group)).length;
+  const expanded = expandedDigestIds.has(batch.id);
+  const domId = `digest-members-${batch.id.replace(/[^a-z0-9_-]/gi, '-')}`;
+  const categoryText = Object.entries(batch.categoryCounts || {})
+    .map(([kind, count]) => `${KIND_LABELS[kind] || '其他事项'} ${Number(count) || 0}`).join(' · ');
+  const count = Number(batch.memberCount) || memberIds.length;
+  const rows = resolved.map(({ memberId, group, raw }) => {
+    const title = group?.title || raw?.title || `历史事项 ${memberId.slice(-8)}`;
+    const status = group ? (isExpired(group) ? '已过期' : (DISPOSITION_LABELS[dispositionStatus(group)] || '当前可用')) : '已进入历史';
+    return `<li><div><b>${esc(title)}</b><small>${esc(status)}${group?.createdAt || raw?.createdAt ? ` · ${timeLabel(group?.createdAt || raw?.createdAt)}` : ''}</small></div>
+      ${group?.target?.fingerprint ? `<button class="btn sm" data-digest-member="${esc(group.id)}">查看</button>` : '<span class="attention-digest-archived">仅留档</span>'}</li>`;
+  }).join('');
+  return `<article class="attention-digest-card" data-digest-id="${esc(batch.id)}">
+    <button class="attention-digest-toggle" data-digest-toggle aria-expanded="${expanded}" aria-controls="${esc(domId)}">
+      <span><b>${esc(batch.title || `市场摘要 · ${count} 项`)}</b><small>${esc(categoryText || `${count} 项关注更新`)} · ${timeLabel(batch.windowStart)}–${timeLabel(batch.windowEnd)}</small></span>
+      <span>${expanded ? '收起' : `展开 ${count} 项`}</span>
+    </button>
+    <div class="attention-digest-meta">原 ${count} 项 · 当前 ${activeCount} 项可继续查看</div>
+    ${deliveryTrace(batch.id)}
+    <ol id="${esc(domId)}" class="attention-digest-members" ${expanded ? '' : 'hidden'}>${rows || '<li><div><b>这份摘要已进入历史记录</b><small>当前无法恢复成员详情，不会补发或改动事项状态。</small></div></li>'}</ol>
+  </article>`;
+}
+
 function rawFallbackGroups() {
-  return loadAttentionInbox().slice().reverse().map(item => ({
-    ...item, type: 'item', memberIds: [item.id], count: 1,
-    unreadCount: item.readAt || isExpired(item) ? 0 : 1, items: [item],
-  }));
+  return loadAttentionInbox().slice().reverse().map(item => {
+    const display = safeFallbackItem(item);
+    return {
+      ...display, type: 'item', memberIds: [item.id], count: 1,
+      unreadCount: !display.actionable || item.readAt || isExpired(item) ? 0 : 1, items: [display],
+    };
+  });
 }
 
 function clusterEvidence(group) {
@@ -150,39 +213,50 @@ function render() {
   if (!initialized) return;
   const groups = triageSnapshot?.groups || rawFallbackGroups();
   const unread = triageSnapshot?.unreadGroupCount ?? groups.filter(group => group.unreadCount).length;
-  const pending = groups.filter(group => !isExpired(group)
+  const activeGroups = groups.filter(group => group.actionable !== false);
+  const historicalGroups = groups.filter(group => group.actionable === false);
+  const pending = activeGroups.filter(group => !isExpired(group)
     && !['resolved', 'dismissed', 'superseded'].includes(dispositionStatus(group))).length;
   const badge = $('#attention-badge');
   badge.textContent = unread > 99 ? '99+' : String(unread);
   badge.hidden = unread === 0;
+  const toggleButton = $('#btn-attention');
+  toggleButton?.setAttribute('aria-label', unread
+    ? `打开提醒中心，${unread} 个未查看`
+    : '打开提醒中心，没有未查看事项');
   const rawUnread = triageSnapshot?.unreadRawCount;
   $('#attention-count').textContent = pending
     ? `${pending} 个待处理 · ${unread} 个未查看${Number(rawUnread) > unread ? ` · 含 ${rawUnread} 条原始事件` : ''}`
-    : unread ? `${unread} 个未查看事项` : '当前没有待处理事项';
+    : unread ? `${unread} 个未查看事项` : historicalGroups.length ? `当前无待处理 · ${historicalGroups.length} 项历史待整理` : '当前没有待处理事项';
   const list = $('#attention-list');
-  list.innerHTML = groups.length ? groups.map(group => {
+  const groupCard = group => {
     const status = dispositionStatus(group);
     const target = group.target?.fingerprint ? group.target : null;
+    const historical = group.actionable === false;
     return `
-    <article class="attention-item ${group.unreadCount ? 'unread' : ''} ${isExpired(group) ? 'expired' : ''} ${group.type === 'cluster' ? 'cluster' : ''}" data-id="${esc(group.id)}" data-members="${esc((group.memberIds || []).join(','))}" data-task-state="${esc(status)}">
-      <div class="attention-item-head"><b>${esc(group.title)}</b><span class="attention-task-state">${esc(DISPOSITION_LABELS[status] || status)}</span><time>${isExpired(group) ? '已过期 · ' : ''}${timeLabel(group.createdAt)}</time></div>
+    <article class="attention-item ${group.unreadCount ? 'unread' : ''} ${isExpired(group) ? 'expired' : ''} ${historical ? 'history-review' : ''} ${group.type === 'cluster' ? 'cluster' : ''}" data-id="${esc(group.id)}" data-members="${esc((group.memberIds || []).join(','))}" data-task-state="${esc(status)}">
+      <div class="attention-item-head"><b>${esc(group.title)}</b>${historical ? '<span class="attention-task-state">历史文本异常</span>' : `<span class="attention-task-state">${esc(DISPOSITION_LABELS[status] || status)}</span>`}<time>${isExpired(group) ? '已过期 · ' : ''}${timeLabel(group.createdAt)}</time></div>
       <p>${esc(group.detail)}</p>
       <small>为什么提醒我：${esc(group.reason)}</small>
-      ${group.type === 'item' ? deliveryTrace(group.id) : ''}
+      ${deliveryTrace(group.id)}
       ${clusterEvidence(group)}
       ${relevanceReceipt(group)}
       <div class="attention-item-actions">
-        ${target ? `<button class="btn sm primary" data-attention-open>${openLabel(group)}</button>` : '<button class="btn sm" disabled>正在生成落点…</button>'}
+        ${historical ? (target ? '<button class="btn sm" data-attention-open>查看可用信息</button>' : '') : (target ? `<button class="btn sm primary" data-attention-open>${openLabel(group)}</button>` : '<button class="btn sm" disabled>正在生成落点…</button>')}
         ${dispositionActions(group, status)}
       </div>
-      <div class="attention-item-feedback" aria-label="告诉深脉这条提醒是否有用">
+      ${historical ? '' : `<div class="attention-item-feedback" aria-label="告诉深脉这条提醒是否有用">
         ${['helpful', ...(group.kind === 'price' ? [] : ['too_frequent', 'irrelevant'])].map(signal => `
           <button class="attention-feedback-btn ${group.feedback === signal ? 'selected' : ''}" data-attention-feedback="${signal}" aria-pressed="${group.feedback === signal}">${FEEDBACK_LABELS[signal]}</button>
         `).join('')}
-      </div>
+      </div>`}
       ${relevanceDraft(group)}
     </article>`;
-  }).join('') : '<div class="attention-empty"><b>现在很安静</b><span>价格到达、阶段变化和重要异动会统一出现在这里。</span></div>';
+  };
+  const digestHtml = digestBatches().map(batch => digestCard(batch, groups)).join('');
+  const activeHtml = activeGroups.map(groupCard).join('');
+  const historyHtml = historicalGroups.length ? `<details class="attention-history-review"><summary>历史与待整理 ${historicalGroups.length}</summary><p>这些旧记录的部分文字无法正确解码，不计入待办，也不会主动推送；原始档案保持不变。</p>${historicalGroups.map(groupCard).join('')}</details>` : '';
+  list.innerHTML = digestHtml + activeHtml + historyHtml || '<div class="attention-empty"><b>现在很安静</b><span>价格到达、阶段变化和重要异动会统一出现在这里。</span></div>';
   renderLearning();
 }
 
@@ -229,7 +303,7 @@ async function renderDeliveryStatus() {
     const desktop = status.channels?.desktop || {};
     const epaper = status.channels?.epaper || {};
     const held = Number(status.heldInCenter) || 0;
-    target.textContent = `Windows：${desktop.enabled ? `已开启 · 已送达 ${desktop.delivered || 0}` : '关闭'}；墨水屏：${epaper.enabled ? `已开启 · 已显示 ${epaper.delivered || 0}` : '关闭'}。${held ? `${held} 项按你的设置只留在中心；` : ''}每条外部提醒在每个已选终端最多一次。`;
+    target.textContent = `Windows：${desktop.enabled ? `已开启 · 已送达 ${desktop.delivered || 0} 批` : '关闭'}；墨水屏：${epaper.enabled ? `已开启 · 已显示 ${epaper.delivered || 0} 批` : '关闭'}。${held ? `${held} 项按你的设置只留在中心；` : ''}摘要成员会冻结，各终端独立确认；送达不等于已查看或已处理。`;
     if (initialized) render();
   } catch {
     target.textContent = '投递状态暂时不可用；设置仍会保存在本机。';
@@ -260,12 +334,10 @@ function scheduleDigest(preferences) {
   if (digestTimer) return;
   digestTimer = setTimeout(() => {
     digestTimer = null;
-    const currentPreferences = loadAttentionPreferences();
-    const items = loadAttentionInbox().filter(item => !item.readAt && !isExpired(item)
-      && attentionDecision(item, currentPreferences).reason === 'digest');
-    if (!items.length) return;
-    const decision = attentionDecision({ priority: 'medium', delivery: 'immediate', kind: 'digest' }, loadAttentionPreferences());
-    if (decision.interrupt) toast(digestMessage(items), 'ok', 7000);
+    // The backend owns the immutable cross-device digest. The web view only
+    // refreshes its center instead of emitting a second, untracked toast.
+    render();
+    renderDeliveryStatus();
   }, preferences.systemDigestMinutes * 60 * 1000);
 }
 
@@ -281,6 +353,13 @@ export function publishAttention(input) {
   const item = makeAttentionItem(input);
   pushAttentionItem(item);
   return { item, decision: attentionDecision(item, loadAttentionPreferences()) };
+}
+
+export function applyAttentionTriageSnapshot(snapshot) {
+  if (!snapshot || !Array.isArray(snapshot.groups)) return false;
+  triageSnapshot = snapshot;
+  render();
+  return true;
 }
 
 export function attentionContext() {
@@ -306,14 +385,33 @@ export function initAttentionCenter(options = {}) {
   knownIds = new Set(loadAttentionInbox().map(item => item && item.id).filter(Boolean));
   navigate = typeof options.navigate === 'function' ? options.navigate : navigate;
   const panel = $('#attention-panel');
-  const toggle = open => {
+  let returnFocus = null;
+  let returnToWhale = false;
+  const toggle = (open, trigger = null, reopenWhale = false) => {
+    if (open) {
+      returnFocus = trigger?.isConnected ? trigger : document.activeElement;
+      returnToWhale = reopenWhale;
+    }
     panel.classList.toggle('open', open);
     panel.setAttribute('aria-hidden', String(!open));
     $('#btn-attention').setAttribute('aria-expanded', String(open));
-    if (open) { render(); renderDeliveryStatus(); refreshTriage(); }
+    if (open) {
+      render(); renderDeliveryStatus(); refreshTriage();
+      setTimeout(() => $('#attention-close')?.focus({ preventScroll: true }), 0);
+    } else if (returnFocus) {
+      const target = returnFocus;
+      const reopen = returnToWhale;
+      returnFocus = null;
+      returnToWhale = false;
+      if (reopen) document.dispatchEvent(new CustomEvent('whale-focus-return', { detail: { target } }));
+      else setTimeout(() => (target?.isConnected ? target : $('#btn-attention'))?.focus({ preventScroll: true }), 0);
+    }
   };
   $('#btn-attention').addEventListener('click', () => toggle(!panel.classList.contains('open')));
   $('#attention-close').addEventListener('click', () => toggle(false));
+  document.addEventListener('attention-center-open', event => {
+    toggle(true, event.detail?.returnFocus, event.detail?.returnToWhale === true);
+  });
   $('#attention-read-all').addEventListener('click', () => {
     api.mutateAttentionTriage(null, 'mark_all_read', null, 'web').then(async result => {
       triageSnapshot = result.triage;
@@ -322,6 +420,52 @@ export function initAttentionCenter(options = {}) {
     }).catch(error => toast(`未能全部标记已读：${error.message}`, 'err'));
   });
   $('#attention-list').addEventListener('click', event => {
+    const retryButton = event.target.closest('[data-delivery-retry]');
+    if (retryButton) {
+      const retryChannel = retryButton.dataset.deliveryRetry;
+      retryButton.disabled = true;
+      api.retryDelivery(retryChannel, retryButton.dataset.deliveryItem)
+        .then(() => {
+          toast(`${retryChannel === 'desktop' ? 'Windows' : '墨水屏'}提醒已重新排队`, 'ok');
+          return renderDeliveryStatus();
+        })
+        .catch(error => { retryButton.disabled = false; toast(`重试失败：${error.message}`, 'err'); });
+      return;
+    }
+    const digest = event.target.closest('.attention-digest-card');
+    const digestToggle = event.target.closest('[data-digest-toggle]');
+    if (digestToggle && digest) {
+      const id = String(digest.dataset.digestId || '');
+      if (expandedDigestIds.has(id)) expandedDigestIds.delete(id); else expandedDigestIds.add(id);
+      render();
+      const next = [...document.querySelectorAll('.attention-digest-card')].find(row => row.dataset.digestId === id);
+      next?.querySelector('[data-digest-toggle]')?.focus();
+      return;
+    }
+    const digestMemberId = event.target.closest('[data-digest-member]')?.dataset.digestMember;
+    if (digestMemberId) {
+      const button = event.target.closest('[data-digest-member]');
+      const group = (triageSnapshot?.groups || rawFallbackGroups()).find(row => String(row.id) === String(digestMemberId));
+      if (!group?.target) { toast('这项内容已进入历史记录，不会自动重做', 'err'); return; }
+      button.disabled = true;
+      button.setAttribute('aria-busy', 'true');
+      Promise.resolve(navigate(group.target, group)).then(found => {
+        if (!found) throw new Error('目标已变化，事项仍保持原状态');
+        return api.mutateAttentionTriage(group.id, 'open', null, 'web', group.target.fingerprint);
+      }).then(result => {
+        triageSnapshot = result.triage;
+        render();
+        $('#mxc-action-status').textContent = '已查看这项提醒，仍待你处理。';
+        syncProfile().catch(() => toast('已记录查看状态；本机档案稍后会自动重试同步', 'err', 5000));
+        if (group.target.entityType !== 'attention') toggle(false);
+      }).catch(error => {
+        button.disabled = false;
+        button.removeAttribute('aria-busy');
+        $('#mxc-action-status').textContent = `未能打开：${error.message || '目标暂不可用'}。原任务仍保持待处理。`;
+        toast(error.message || '暂时无法打开这项内容', 'err');
+      });
+      return;
+    }
     const card = event.target.closest('.attention-item');
     if (!card) return;
     const group = (triageSnapshot?.groups || rawFallbackGroups())
@@ -367,18 +511,6 @@ export function initAttentionCenter(options = {}) {
         render();
         toast(`已只调整 ${preview.scope.targetLabel} · ${preview.scope.topicLabel}，可随时撤销。`, 'ok', 5500);
       }).catch(error => { button.disabled = false; toast(`降噪未生效：${error.message}`, 'err', 6000); });
-      return;
-    }
-    const retryChannel = event.target.closest('[data-delivery-retry]')?.dataset.deliveryRetry;
-    if (retryChannel) {
-      const button = event.target.closest('[data-delivery-retry]');
-      button.disabled = true;
-      api.retryDelivery(retryChannel, card.dataset.id)
-        .then(() => {
-          toast(`${retryChannel === 'desktop' ? 'Windows' : '墨水屏'}提醒已重新排队`, 'ok');
-          return renderDeliveryStatus();
-        })
-        .catch(error => { button.disabled = false; toast(`重试失败：${error.message}`, 'err'); });
       return;
     }
     if (event.target.closest('[data-attention-read]')) {
@@ -437,22 +569,27 @@ export function initAttentionCenter(options = {}) {
     const open = event.target.closest('[data-attention-open]');
     if (open && group?.target) {
       open.disabled = true;
+      open.setAttribute('aria-busy', 'true');
       const oldText = open.textContent;
       open.textContent = '正在定位…';
       Promise.resolve(navigate(group.target, group)).then(found => {
         if (!found) throw new Error('目标已变化或暂时无法定位，事项仍保持待处理');
         return api.mutateAttentionTriage(card.dataset.id, 'open', null, 'web', group.target.fingerprint);
-      }).then(async result => {
+      }).then(result => {
         triageSnapshot = result.triage;
-        await syncProfile();
+        render();
         const next = (result.triage?.groups || []).find(row => String(row.id) === String(card.dataset.id));
         bus.dispatchEvent(new CustomEvent('attention-disposition', {
           detail: { groupId: card.dataset.id, disposition: next?.disposition, target: next?.target || group.target },
         }));
+        $('#mxc-action-status').textContent = '已查看这项提醒，仍待你处理。';
+        syncProfile().catch(() => toast('已记录查看状态；本机档案稍后会自动重试同步', 'err', 5000));
         if (group.target.entityType !== 'attention') toggle(false);
       }).catch(error => {
         open.disabled = false;
+        open.removeAttribute('aria-busy');
         open.textContent = oldText;
+        $('#mxc-action-status').textContent = `未能打开：${error.message || '目标暂不可用'}。原任务仍保持待处理。`;
         toast(error.message || '没有找到提醒对应的对象', 'err', 6000);
         refreshTriage();
       });
@@ -507,6 +644,10 @@ export function initAttentionCenter(options = {}) {
   document.addEventListener('attention-open', event => {
     const id = String(event.detail?.id || '');
     if (!id) return;
+    if (id.startsWith('digest:')) {
+      document.dispatchEvent(new CustomEvent('attention-digest-open', { detail: { batchId: id } }));
+      return;
+    }
     toggle(true);
     window.setTimeout(() => {
       const card = [...document.querySelectorAll('.attention-item')]
@@ -516,6 +657,26 @@ export function initAttentionCenter(options = {}) {
       card.classList.add('attention-target');
       window.setTimeout(() => card.classList.remove('attention-target'), 2600);
     }, 120);
+  });
+  document.addEventListener('attention-digest-open', async event => {
+    const id = String(event.detail?.batchId || event.detail?.target?.entityId || '');
+    const acknowledge = typeof event.detail?.acknowledge === 'function' ? event.detail.acknowledge : () => {};
+    if (!id) { acknowledge(false); return; }
+    toggle(true);
+    await renderDeliveryStatus();
+    expandedDigestIds.add(id);
+    render();
+    const card = [...document.querySelectorAll('.attention-digest-card')].find(row => row.dataset.digestId === id);
+    if (!card) {
+      toast('这份摘要已归档，已为你打开当前提醒；不会补发或改动事项状态', 'err', 6000);
+      acknowledge(false);
+      return;
+    }
+    card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    card.classList.add('attention-target');
+    card.querySelector('[data-digest-toggle]')?.focus();
+    window.setTimeout(() => card.classList.remove('attention-target'), 2600);
+    acknowledge(true);
   });
   document.addEventListener('click', event => {
     if (panel.classList.contains('open') && !panel.contains(event.target) && !event.target.closest('#btn-attention')) toggle(false);

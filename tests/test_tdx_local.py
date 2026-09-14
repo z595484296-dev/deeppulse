@@ -1,11 +1,80 @@
 import unittest
-from unittest.mock import patch
+import urllib.error
+from unittest.mock import MagicMock, patch
 
 import server
 import tdx_local
 
 
 class TdxLocalAdapterTests(unittest.TestCase):
+    def test_market_timestamp_normalizes_compact_dates_without_changing_time(self):
+        for source, expected in [
+            ('20250506', '2025-05-06'), (20260914, '2026-09-14'),
+            ('202609140931', '2026-09-14 09:31:00'),
+            ('20260914093105', '2026-09-14 09:31:05'),
+            ('2026-09-14T09:31:05', '2026-09-14 09:31:05'),
+        ]:
+            self.assertEqual(tdx_local._market_timestamp(source), expected)
+
+    def test_market_timestamp_rejects_invalid_and_ambiguous_times(self):
+        for value in ['20260230', '20260914243100', '2026914', '', 'unknown', '1720000000']:
+            with self.subTest(value=value), self.assertRaises(tdx_local.TdxLocalError):
+                tdx_local._market_timestamp(value)
+
+    def test_kline_normalizes_iso_and_reports_unverified_calendar_gap(self):
+        response = {'value': [{'Date': date, 'Open': 1, 'High': 2, 'Low': 1, 'Close': 2}
+                              for date in ['20260821', '20260914']], 'latency_ms': 1}
+        with patch.object(tdx_local, 'rpc_call', return_value=response):
+            result = tdx_local.kline('601138', n=2)
+        self.assertEqual([r['date'] for r in result['rows']], ['2026-08-21', '2026-09-14'])
+        self.assertEqual(result['history_quality']['continuity'], 'unverified')
+        self.assertEqual(result['history_quality']['calendar_gaps'][0]['calendar_days'], 24)
+
+    def test_kline_rejects_invalid_duplicate_and_reverse_dates(self):
+        for dates in [['20260914', 'bad'], ['20260914', '20260914'], ['20260914', '20260913']]:
+            response = {'value': [{'Date': d, 'Close': 2} for d in dates], 'latency_ms': 1}
+            with patch.object(tdx_local, 'rpc_call', return_value=response):
+                with self.assertRaises(tdx_local.TdxLocalError):
+                    tdx_local.kline('601138', n=2)
+
+    def test_local_transport_explicitly_disables_proxy_without_global_mutation(self):
+        with patch.object(tdx_local.urllib.request, 'ProxyHandler') as handler, \
+                patch.object(tdx_local.urllib.request, 'build_opener') as build, \
+                patch.object(tdx_local.urllib.request, 'install_opener') as install:
+            self.assertIs(tdx_local._local_opener(), build.return_value)
+        handler.assert_called_once_with({})
+        build.assert_called_once_with(handler.return_value)
+        install.assert_not_called()
+
+    def test_rpc_uses_fixed_direct_local_transport_and_keeps_timeout(self):
+        response = MagicMock(status=200)
+        response.read.return_value = b'{"result":{"ErrorId":"0","Value":[]}}'
+        opener = MagicMock()
+        opener.open.return_value.__enter__.return_value = response
+        with patch.object(tdx_local, '_local_opener', return_value=opener), \
+                patch.object(tdx_local.urllib.request, 'urlopen') as global_open:
+            result = tdx_local.rpc_call('get_match_stkinfo', {'key_word': 'test'}, timeout=1)
+        self.assertEqual(result['value'], [])
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, 'http://127.0.0.1:17709/')
+        self.assertEqual(request.get_method(), 'POST')
+        self.assertEqual(opener.open.call_args.kwargs['timeout'], 1)
+        global_open.assert_not_called()
+
+    def test_connection_refusal_explains_local_service_recovery(self):
+        opener = MagicMock()
+        opener.open.side_effect = urllib.error.URLError(ConnectionRefusedError(10061, 'refused'))
+        with patch.object(tdx_local, '_local_opener', return_value=opener):
+            with self.assertRaisesRegex(tdx_local.TdxLocalError, '127.0.0.1:17709.*拒绝连接') as caught:
+                tdx_local.rpc_call('get_match_stkinfo')
+        self.assertIn('等待进入主界面后重试', str(caught.exception))
+        self.assertEqual(opener.open.call_count, 1)
+
+    def test_timeout_is_not_misclassified_as_connection_refusal(self):
+        self.assertFalse(tdx_local._connection_refused(urllib.error.URLError(TimeoutError())))
+        self.assertFalse(tdx_local._connection_refused(urllib.error.HTTPError(
+            tdx_local.TDX_RPC_URL, 502, 'Bad Gateway', {}, None)))
+
     def test_trade_methods_are_blocked_by_code(self):
         with self.assertRaises(tdx_local.TdxLocalError):
             tdx_local.rpc_call('order_stock', {'stock_code': '600519.SH'})

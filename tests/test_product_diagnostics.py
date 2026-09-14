@@ -1,6 +1,7 @@
 import io
 import json
 import os
+from pathlib import Path
 import tempfile
 import unittest
 import zipfile
@@ -10,6 +11,17 @@ import server
 
 
 class ProductDiagnosticsTests(unittest.TestCase):
+    def test_runtime_desktop_and_web_versions_match_manifest(self):
+        root = Path(__file__).resolve().parents[1]
+        version = json.loads((root / "deeppulse.manifest.json").read_text(encoding="utf-8"))["version"]
+        self.assertEqual(server.VERSION, version)
+        self.assertIn(f"<Version>{version}</Version>",
+                      (root / "desktop/DeepSeekHarnessDesktop.csproj").read_text(encoding="utf-8"))
+        self.assertIn(f"js/app.js?v={version}", (root / "web/index.html").read_text(encoding="utf-8"))
+
+    def test_http_server_identity_tracks_product_version(self):
+        self.assertEqual(server.Handler.server_version, f'DeepPulse/{server.VERSION}')
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.history_patch = patch.object(
@@ -79,7 +91,7 @@ class ProductDiagnosticsTests(unittest.TestCase):
                        'sk-private-value', '601138'):
             self.assertNotIn(secret, encoded)
         self.assertIn('API 密钥', report['privacy'])
-        self.assertEqual(report['version'], '1.42.8')
+        self.assertEqual(report['version'], server.VERSION)
 
     def test_desktop_heartbeat_changes_optional_desktop_state(self):
         before = self.report()
@@ -97,6 +109,13 @@ class ProductDiagnosticsTests(unittest.TestCase):
         self.assertIn('生命周期保护', desktop['summary'])
         self.assertEqual(desktop['trend'], 'recovered')
         self.assertNotIn('must-not-appear', json.dumps(after, ensure_ascii=False))
+
+    def test_harness_warning_is_optional_for_the_standalone_workbench(self):
+        report = self.report(harness=False)
+        harness = next(row for row in report['components'] if row['id'] == 'harness')
+        self.assertEqual(harness['state'], 'warn')
+        self.assertTrue(harness['optional'])
+        self.assertNotEqual(report['overall'], 'action_required')
 
     def test_desktop_heartbeat_discloses_missing_lifetime_protection(self):
         server.update_desktop_heartbeat({

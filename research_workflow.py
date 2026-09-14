@@ -49,6 +49,117 @@ MAX_RUNS = 20
 MAX_TIMELINE_ITEMS = 80
 
 
+RESEARCH_INTENT_MODEL_VERSION = 'research-intent-preview-v1'
+
+
+def preview_research_intent(text, known_targets=None, environment=None, now=None):
+    """Turn an explicit research request into a zero-write, editable workflow preview.
+
+    Entity matching is intentionally limited to targets already known by the local
+    profile.  This function never searches the network and never creates, runs, or
+    watches a workflow.
+    """
+    raw = _text(text, 1200)
+    explicit = re.search(r'(跟踪|监测|守望|持续研究|帮我研究|研究一下|验证)', raw)
+    if not explicit:
+        return {
+            'modelVersion': RESEARCH_INTENT_MODEL_VERSION,
+            'ready': False,
+            'clarification': '请明确告诉我想跟踪、研究或验证什么对象。',
+            'contract': {'zeroWrite': True, 'externalAccess': False},
+        }
+
+    targets = []
+    for row in known_targets if isinstance(known_targets, list) else []:
+        if not isinstance(row, dict):
+            continue
+        code = re.sub(r'\D', '', _text(row.get('code'), 20))[:6]
+        name = _text(row.get('name'), 80)
+        if len(code) == 6 and name:
+            targets.append({'type': 'stock', 'code': code, 'name': name})
+
+    code_match = re.search(r'(?<!\d)(\d{6})(?!\d)', raw)
+    target = None
+    if code_match:
+        code = code_match.group(1)
+        target = next((row for row in targets if row['code'] == code), None)
+        target = deepcopy(target) if target else {'type': 'stock', 'code': code, 'name': code}
+    else:
+        matches = [row for row in targets if row['name'] and row['name'] in raw]
+        if matches:
+            target = deepcopy(sorted(matches, key=lambda row: len(row['name']), reverse=True)[0])
+
+    if not target:
+        return {
+            'modelVersion': RESEARCH_INTENT_MODEL_VERSION,
+            'ready': False,
+            'clarification': '我还不能只靠名称确认证券代码。请补充 6 位代码，我再生成可编辑预览。',
+            'contract': {'zeroWrite': True, 'externalAccess': False},
+        }
+
+    day_match = re.search(r'(?:未来|接下来)?\s*(\d{1,2})\s*个?(?:交易日|工作日|天)', raw)
+    review_days = int(day_match.group(1)) if day_match else 5
+    if review_days not in REVIEW_DAYS:
+        return {
+            'modelVersion': RESEARCH_INTENT_MODEL_VERSION,
+            'ready': False,
+            'clarification': '研究窗口目前支持 1、3、5、10 或 20 个工作日，请选择一个。',
+            'target': target,
+            'contract': {'zeroWrite': True, 'externalAccess': False},
+        }
+
+    sources = []
+    if re.search(r'公告|披露|回购|财报|半年报|年报|业绩|管理层', raw):
+        sources.append('official_disclosures')
+    if re.search(r'量价|股价|走势|K\s*线|均线|成交|技术|支撑|阻力|相对强弱', raw, re.I):
+        sources.append('market_quote')
+    if re.search(r'宏观|利率|汇率|跨市场|同行|行业|估值', raw):
+        sources.append('akshare_macro')
+    if re.search(r'通达信|TQ-?Local', raw, re.I):
+        sources.append('tdx_local')
+    if re.search(r'快讯|新闻|舆情|事件雷达', raw):
+        sources.append('event_news')
+    if not sources:
+        sources = ['official_disclosures', 'market_quote']
+
+    continuous_requested = bool(re.search(r'有(?:实质|重要)?变化.*提醒|持续跟踪|持续监测|守望', raw))
+    reminder_requested = bool(re.search(r'到期.*提醒|复盘.*提醒', raw))
+    title = f"{target['name']}研究守望"
+    draft = {
+        'kind': 'one_off',
+        'title': title,
+        'target': target,
+        'question': raw,
+        'sources': sources,
+        'reviewDays': review_days,
+        'outputs': ['dashboard_card', 'review_note', 'deepseek_brief'],
+        'reminderEnabled': reminder_requested,
+    }
+    preview = preview_workflow(draft, environment, now)
+    return {
+        'modelVersion': RESEARCH_INTENT_MODEL_VERSION,
+        'ready': preview.get('ready') is True,
+        'draft': preview.get('draft'),
+        'preview': preview,
+        'assumptions': ([f'未说明窗口，暂按 {review_days} 个工作日，可在预览中修改。']
+                        if not day_match else []),
+        'continuousRequested': continuous_requested,
+        'continuousWatchEnabled': False,
+        'message': ('已整理为可编辑预览；持续守望仍是关闭的，创建后需另行预览并确认。'
+                    if continuous_requested else '已整理为可编辑预览，尚未创建或运行。'),
+        'contract': {
+            'zeroWrite': True,
+            'externalAccess': False,
+            'workflowCreated': False,
+            'workflowRun': False,
+            'continuousWatchEnabled': False,
+            'aiDutyEnabled': False,
+            'watchlistChanged': False,
+            'tradingAllowed': False,
+        },
+    }
+
+
 def _template_text(value, target):
     """Replace the original subject with explicit parameters, never old conclusions."""
     text = _text(value, 1200)

@@ -150,6 +150,80 @@ class MarketRoutineTests(unittest.TestCase):
         self.assertEqual(result['state'], 'paused')
         self.assertEqual(result['published'], 0)
 
+    def test_disabling_routine_during_slow_read_discards_stale_result(self):
+        self._enable(intraday=True)
+
+        def slow_emotion(_force):
+            server.save_routine_config({'tasks': {'intraday': False}})
+            return self._emotion()
+
+        result = server.process_market_routine_once(
+            datetime(2026, 8, 21, 10, 30, tzinfo=server.BJC),
+            emotion_loader=slow_emotion)
+        self.assertEqual(result['state'], 'discarded_after_authorization_change')
+        self.assertEqual(result['published'], 0)
+        data = server.load_profile()['data']
+        self.assertEqual(data.get('attention_inbox') or [], [])
+        self.assertEqual(data.get('routine_receipts') or [], [])
+
+    def test_changing_delivery_during_slow_read_requires_next_fresh_run(self):
+        self._enable(intraday=True)
+
+        def slow_emotion(_force):
+            cfg = server.load_routine_config()
+            server.save_routine_config({**cfg, 'delivery': 'center_only'})
+            return self._emotion()
+
+        result = server.process_market_routine_once(
+            datetime(2026, 8, 21, 10, 30, tzinfo=server.BJC),
+            emotion_loader=slow_emotion)
+        self.assertEqual(result['state'], 'discarded_after_authorization_change')
+        self.assertEqual(server.load_profile()['data'].get('routine_receipts') or [], [])
+
+    def test_skip_next_during_slow_read_wins_over_pending_publish(self):
+        self._enable(intraday=True)
+        now = datetime(2026, 8, 21, 10, 30, tzinfo=server.BJC)
+
+        def slow_emotion(_force):
+            server.mutate_routine_action('skip_next', now)
+            return self._emotion()
+
+        result = server.process_market_routine_once(now, emotion_loader=slow_emotion)
+        self.assertEqual(result['state'], 'discarded_after_user_skip')
+        self.assertEqual(result['published'], 0)
+        data = server.load_profile()['data']
+        self.assertEqual(len(data.get('routine_skips') or []), 1)
+        self.assertEqual(data.get('routine_receipts') or [], [])
+        self.assertEqual(data.get('attention_inbox') or [], [])
+        again = server.process_market_routine_once(now, emotion_loader=lambda force: self._emotion())
+        self.assertEqual(again['state'], 'completed_window')
+        self.assertEqual(again['published'], 0)
+
+    def test_pause_during_slow_read_discards_pending_publish(self):
+        self._enable(intraday=True)
+        now = datetime(2026, 8, 21, 10, 30, tzinfo=server.BJC)
+
+        def slow_emotion(_force):
+            server.mutate_routine_action('pause_until_morning', now)
+            return self._emotion()
+
+        result = server.process_market_routine_once(now, emotion_loader=slow_emotion)
+        self.assertEqual(result['state'], 'discarded_after_authorization_change')
+        self.assertEqual(result['published'], 0)
+        self.assertEqual(server.load_profile()['data'].get('routine_receipts') or [], [])
+
+    def test_routine_claim_cannot_authorize_a_different_item(self):
+        self._enable(intraday=True)
+        now = datetime(2026, 8, 21, 10, 30, tzinfo=server.BJC)
+        cfg = server.load_routine_config()
+        claim = server._routine_authorization_claim(cfg, 'intraday', now)
+        item = server.build_routine_attention('intraday', now, lambda force: self._emotion())
+        item['id'] = 'routine:intraday:2026-08-22'
+        result = server.commit_routine_attention(
+            item, authorization_claim=claim, current=now, return_state=True)
+        self.assertEqual(result['state'], 'discarded_invalid_authorization_claim')
+        self.assertEqual(result['published'], 0)
+
 
 if __name__ == '__main__':
     unittest.main()

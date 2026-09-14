@@ -1,5 +1,6 @@
 # DeepPulse runtime state and credentials
 data/
+.runtime/
 .env
 .env.*
 !.env.example
@@ -28,3 +29,9 @@ Thumbs.db
 *.log
 *.tmp
 *.bak
+
+# Isolated Chan engine review / toolchain / build products
+.runtime/chan-rust/
+.runtime/chanlun-engine-review/
+vendor/chanlun-engine/chanlun/target/
+integrations/chanlun-engine/target/

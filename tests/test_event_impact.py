@@ -119,6 +119,63 @@ class EventServiceTests(unittest.TestCase):
             finally:
                 server.PROFILE_FILE = old_profile
 
+    def test_disabling_event_service_during_collection_discards_stale_snapshot(self):
+        old_profile = server.PROFILE_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                server.PROFILE_FILE = os.path.join(tmp, 'profile.json')
+                with open(server.PROFILE_FILE, 'w', encoding='utf-8') as handle:
+                    json.dump({'schema': 1, 'revision': 0, 'data': {
+                        'event_service': {'enabled': True, 'delivery': 'digest'},
+                        'watchlist': WATCH,
+                    }}, handle)
+
+                def collector(current):
+                    snapshot = server.collect_event_impact(
+                        current=current,
+                        profile_data={'event_service': {'enabled': True}, 'watchlist': WATCH},
+                        macro_loader=lambda _day: {'calendar': [], 'corroboration': [], 'errors': []},
+                        news_loader=lambda: NEWS, stock_loader=lambda: CATALOG)
+                    server.save_event_service_config({'enabled': False})
+                    return snapshot
+
+                result = server.process_event_service_once(
+                    datetime(2026, 8, 22, 10, 0, tzinfo=server.BJC), collector=collector)
+                self.assertEqual(result['state'], 'discarded_after_authorization_change')
+                self.assertEqual(result['published'], 0)
+                data = server.load_profile()['data']
+                self.assertEqual(data.get('attention_inbox') or [], [])
+                self.assertEqual(data.get('event_receipts') or [], [])
+            finally:
+                server.PROFILE_FILE = old_profile
+
+    def test_watchlist_change_during_collection_discards_old_linkage(self):
+        old_profile = server.PROFILE_FILE
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                server.PROFILE_FILE = os.path.join(tmp, 'profile.json')
+                with open(server.PROFILE_FILE, 'w', encoding='utf-8') as handle:
+                    json.dump({'schema': 1, 'revision': 0, 'data': {
+                        'event_service': {'enabled': True, 'delivery': 'digest'},
+                        'watchlist': WATCH,
+                    }}, handle)
+
+                def collector(current):
+                    snapshot = server.collect_event_impact(
+                        current=current,
+                        profile_data={'event_service': {'enabled': True}, 'watchlist': WATCH},
+                        macro_loader=lambda _day: {'calendar': [], 'corroboration': [], 'errors': []},
+                        news_loader=lambda: NEWS, stock_loader=lambda: CATALOG)
+                    server.save_profile({'watchlist': [{'code': '600519', 'name': '贵州茅台'}]})
+                    return snapshot
+
+                result = server.process_event_service_once(
+                    datetime(2026, 8, 22, 10, 0, tzinfo=server.BJC), collector=collector)
+                self.assertEqual(result['state'], 'discarded_after_authorization_change')
+                self.assertEqual(result['published'], 0)
+            finally:
+                server.PROFILE_FILE = old_profile
+
 
 if __name__ == '__main__':
     unittest.main()

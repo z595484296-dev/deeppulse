@@ -13,7 +13,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 
-MODEL_VERSION = 'attention-triage-v1'
+MODEL_VERSION = 'attention-triage-v2'
 BJ = timezone(timedelta(hours=8))
 
 DISPOSITION_STATES = {'pending', 'opened', 'in_progress', 'resolved', 'snoozed', 'dismissed', 'superseded'}
@@ -23,6 +23,40 @@ TARGET_ENTITY_TYPES = {
     'security', 'data_component', 'service_recommendation', 'review_day',
     'observation_rule',
 }
+
+
+def attention_text_readable(value):
+    """Reject legacy mojibake without trying to reconstruct financial meaning."""
+    text = _text(value).strip()
+    if not text or '\ufffd' in text:
+        return False
+    return text.count('?') < max(3, int(len(text) * .12))
+
+
+def safe_attention_item(item):
+    """Return a response-only presentation; the persisted attention row is untouched."""
+    row = dict(item) if isinstance(item, dict) else {}
+    kind = _text(row.get('kind')) or 'system'
+    bad_fields = [key for key in ('title', 'detail', 'reason')
+                  if _text(row.get(key)).strip() and not attention_text_readable(row.get(key))]
+    if not bad_fields:
+        row['displayState'] = 'readable'
+        row['actionable'] = True
+        return row
+    label = '研究假设' if kind == 'hypothesis_review' else ('事件提醒' if kind == 'event' else '提醒')
+    if 'title' in bad_fields:
+        row['title'] = '一条历史%s需要整理' % label
+    if 'detail' in bad_fields:
+        row['detail'] = '原始说明无法正确解码。可核对现有来源和时间，或将其标记为已处理。'
+    if 'reason' in bad_fields:
+        row['reason'] = '历史文本异常；系统没有猜测或补写原始含义'
+    row['displayState'] = 'legacy_unreadable'
+    row['actionable'] = False
+    row['contentQuality'] = {
+        'state': 'legacy_unreadable', 'badFields': bad_fields,
+        'rawRecordPreserved': True, 'inferredMeaning': False,
+    }
+    return row
 
 
 def _disposition(item):
@@ -222,6 +256,7 @@ def build_attention_triage(items=None, now_ms=None):
     """Return stable groups without mutating or discarding raw attention items."""
     now_ms = int(now_ms or time.time() * 1000)
     raw = [row for row in (items or []) if isinstance(row, dict) and _text(row.get('id'))]
+    safe_by_id = {_text(row.get('id')): safe_attention_item(row) for row in raw}
     event_buckets = {}
     singles = []
     for item in raw:
@@ -266,41 +301,54 @@ def build_attention_triage(items=None, now_ms=None):
             'createdAt': max(int(row.get('createdAt') or 0) for row in members),
             'expiresAt': max(int(row.get('expiresAt') or 0) for row in members),
             'readAt': None if active_unread else max(int(row.get('readAt') or 0) for row in members),
-            'feedback': latest.get('feedback'), 'sources': sources[:4], 'items': members,
+            'feedback': latest.get('feedback'), 'sources': sources[:4],
+            'items': [safe_by_id.get(_text(row.get('id')), safe_attention_item(row)) for row in members],
             'target': target, 'disposition': disposition,
             'relevanceScope': relevance_scope,
+            'displayState': ('partially_unreadable' if any(
+                safe_by_id.get(_text(row.get('id')), {}).get('displayState') == 'legacy_unreadable'
+                for row in members) else 'readable'),
+            'actionable': True,
             'traceability': {'rawCount': len(members), 'evidencePreserved': True, 'causalClaim': False},
         })
 
     for item in singles:
+        display = safe_by_id.get(_text(item.get('id')), safe_attention_item(item))
+        quarantined = display.get('displayState') == 'legacy_unreadable'
         disposition = _disposition(item)
         target = _typed_target(item)
         relevance_scope = attention_relevance_scope(item) if item.get('kind') == 'event' else None
         groups.append({
             'id': _text(item.get('id')), 'type': 'item', 'kind': item.get('kind') or 'system',
             'memberIds': [_text(item.get('id'))], 'count': 1,
-            'unreadCount': 0 if item.get('readAt') or _expired(item, now_ms) else 1,
-            'priority': item.get('priority') or 'medium', 'title': item.get('title') or '市场更新',
-            'detail': item.get('detail') or '', 'reason': item.get('reason') or '',
+            'unreadCount': 0 if quarantined or item.get('readAt') or _expired(item, now_ms) else 1,
+            'priority': item.get('priority') or 'medium', 'title': display.get('title') or '市场更新',
+            'detail': display.get('detail') or '', 'reason': display.get('reason') or '',
             'page': item.get('page'), 'createdAt': int(item.get('createdAt') or 0),
             'expiresAt': int(item.get('expiresAt') or 0), 'readAt': item.get('readAt'),
-            'feedback': item.get('feedback'), 'items': [item],
+            'feedback': item.get('feedback'), 'items': [display],
             'target': target, 'disposition': disposition,
             'relevanceScope': relevance_scope,
+            'displayState': display.get('displayState'),
+            'contentQuality': display.get('contentQuality'),
+            'actionable': not quarantined,
             'traceability': {'rawCount': 1, 'evidencePreserved': True, 'causalClaim': False},
         })
     groups.sort(key=lambda row: (bool(row.get('unreadCount')), int(row.get('createdAt') or 0)), reverse=True)
     return {
         'modelVersion': MODEL_VERSION, 'generatedAt': now_ms,
         'rawCount': len(raw), 'groupCount': len(groups),
-        'unreadRawCount': sum(1 for row in raw if not row.get('readAt') and not _expired(row, now_ms)),
+        'unreadRawCount': sum(1 for row in raw if safe_by_id[_text(row.get('id'))].get('actionable')
+                              and not row.get('readAt') and not _expired(row, now_ms)),
         'unreadGroupCount': sum(1 for row in groups if row.get('unreadCount')),
+        'historicalReviewCount': sum(1 for row in groups if row.get('actionable') is False),
         'groups': groups,
         'policy': {
             'groupingOnly': True, 'rawEvidencePreserved': True,
             'highPriorityPriceAlertsStayIndividual': True,
             'typedTargetsServerGenerated': True,
             'deliveryReadDispositionSeparated': True,
-            'statement': '未读数按可处理主题计算；原始事件不删除、不改写，也不据此自动交易。',
+            'unreadableHistoryQuarantined': True,
+            'statement': '未读数按可处理主题计算；不可读历史只做安全展示，原始档案不删除、不改写，也不据此自动交易。',
         },
     }

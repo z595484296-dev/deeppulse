@@ -37,19 +37,18 @@ class ServicePlanTests(unittest.TestCase):
         self.assertFalse(tasks['pre_market'])
         self.assertTrue(tasks['close_review'])
 
-    def test_apply_requires_confirmation_and_preserves_unrelated_preferences(self):
+    def test_legacy_client_draft_can_no_longer_be_applied(self):
         server.save_profile({'attention_preferences': {
             'desktopSystemEnabled': True, 'epaperDeliveryEnabled': True, 'kindControls': {'news': {'delivery': 'digest'}},
         }})
         plan = server.parse_service_intent('盘前提醒，晚上别打扰')
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, '旧版服务草稿'):
             server.apply_service_plan_draft(plan['draft'])
-        saved = server.apply_service_plan_draft(plan['draft'], confirmed=True)
-        prefs = saved['data']['attention_preferences']
-        self.assertTrue(prefs['desktopSystemEnabled'])
-        self.assertTrue(prefs['epaperDeliveryEnabled'])
-        self.assertIn('news', prefs['kindControls'])
-        self.assertTrue(saved['data']['market_routine']['tasks']['pre_market'])
+        with self.assertRaisesRegex(ValueError, '旧版服务草稿'):
+            server.apply_service_plan_draft(plan['draft'], confirmed=True)
+        saved = server.load_profile()['data']['attention_preferences']
+        self.assertTrue(saved['desktopSystemEnabled'])
+        self.assertIn('news', saved['kindControls'])
 
     def test_pause_resume_and_single_skip_are_reversible(self):
         server.save_routine_config({'tasks': {'pre_market': True, 'intraday': True}})

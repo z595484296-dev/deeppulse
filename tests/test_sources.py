@@ -42,12 +42,20 @@ class OfficialSourceTests(unittest.TestCase):
             'supported': True, 'installed': False, 'process_running': False,
             'service_ready': False, 'status': 'not_installed', 'read_only': True,
         }
-        with patch.object(server.tdx_local_api, 'environment_status', return_value=tdx_env):
+        qmt_env = {
+            'status': 'waiting', 'read_only': True,
+            'account_access': False, 'order_access': False,
+        }
+        with patch.object(server.tdx_local_api, 'environment_status', return_value=tdx_env), \
+                patch.object(server.qmt_signal_api, 'environment_status', return_value=qmt_env):
             items = {item['id']: item for item in server.source_catalog()['items']}
         self.assertEqual(items['cninfo']['status'], 'unobserved')
         self.assertEqual(items['sse']['status'], 'reference')
         self.assertEqual(items['tdx_local']['status'], 'not_installed')
         self.assertTrue(items['tdx_local']['environment']['read_only'])
+        self.assertEqual(items['qmt_signal']['status'], 'waiting')
+        self.assertFalse(items['qmt_signal']['environment']['account_access'])
+        self.assertFalse(items['qmt_signal']['environment']['order_access'])
 
 
 if __name__ == '__main__':

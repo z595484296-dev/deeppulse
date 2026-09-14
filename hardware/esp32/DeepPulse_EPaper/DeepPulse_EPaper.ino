@@ -248,6 +248,10 @@ bool fetchAndMaybeDisplay() {
   if (refreshPolicy != "stable" && !contentChanged && !maintenanceDue &&
       !enteredAlert && !modeChanged) {
     Serial.println("display skipped: decision content unchanged");
+    if (deliveryItem.length() > 0) {
+      Serial.println("display unchanged: retrying delivery acknowledgement");
+      return acknowledgeDelivery(deliveryItem, "delivered");
+    }
     return true;
   }
 

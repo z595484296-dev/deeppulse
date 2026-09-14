@@ -1,7 +1,7 @@
 /* 深脉 DeepPulse — ECharts 图表构建器（深色金融终端主题）
    涨=红 #f6465d  跌=绿 #2ebd85（A股惯例） */
 
-import { UP, DOWN, FLAT, ACCENT, PHASE_COLORS } from './util.js?v=1.42.3';
+import { UP, DOWN, FLAT, ACCENT, PHASE_COLORS, esc } from './util.js?v=2.5.14';
 
 const registry = [];
 if (typeof window !== 'undefined') {
@@ -9,8 +9,8 @@ if (typeof window !== 'undefined') {
 }
 
 export function initChart(el) {
-  const chart = echarts.init(el, null, { renderer: 'canvas' });
-  registry.push(chart);
+  const chart = echarts.getInstanceByDom(el) || echarts.init(el, null, { renderer: 'canvas' });
+  if (!registry.includes(chart)) registry.push(chart);
   return chart;
 }
 
@@ -165,6 +165,28 @@ export function ztIdxChart(el, seriesList) {
 }
 
 /* ---------------- K线 + 均线 + 成交量 + MACD ---------------- */
+// A provider's percentage and a return derived from displayed adjusted closes
+// are different evidence. Never turn null, an absent first reference or NaN into 0.
+export function klineChangeDescription(rows, index) {
+  const row = rows[index];
+  const finite = value => typeof value === 'number' && Number.isFinite(value);
+  const calculatedLabel = '较前收（图中口径计算）';
+  if (finite(row?.pct) && row.pct_basis !== 'unavailable') {
+    return { label: row.pct_basis === 'previous_adjusted_close' ? calculatedLabel : '涨跌幅',
+      value: row.pct, referenceDate: row.pct_basis === 'previous_adjusted_close'
+        ? row.pct_reference_date || null : null };
+  }
+  const previous = index > 0 ? rows[index - 1] : null;
+  const ordered = typeof previous?.date === 'string' && typeof row?.date === 'string'
+    && Number.isFinite(Date.parse(previous.date)) && Number.isFinite(Date.parse(row.date))
+    && Date.parse(previous.date) < Date.parse(row.date);
+  if (ordered && finite(previous.close) && previous.close > 0 && finite(row.close) && row.close > 0) {
+    const value = (row.close / previous.close - 1) * 100;
+    if (Number.isFinite(value)) return { label: calculatedLabel, value, referenceDate: previous.date };
+  }
+  return { label: '涨跌幅', value: null, referenceDate: null };
+}
+
 export function klineChart(el, rows, opts = {}) {
   const chart = initChart(el);
   const n = rows.length;
@@ -275,11 +297,17 @@ export function klineChart(el, rows, opts = {}) {
     tooltip: {
       ...TOOLTIP, trigger: 'axis', axisPointer: { type: 'cross', lineStyle: { color: 'rgba(148,163,184,.4)' } },
       formatter: ps => {
-        const i = ps[0].dataIndex; const r = rows[i];
-        return `<div style="font-size:12px">${r.date}</div>
+        const i = ps?.[0]?.dataIndex; const r = rows[i];
+        if (!r) return '';
+        const change = klineChangeDescription(rows, i);
+        const changeText = change.value == null ? '--（源未提供）' : `${change.value.toFixed(2)}%`;
+        const volumeText = typeof r.volume === 'number' && Number.isFinite(r.volume) && r.volume >= 0
+          ? `${(r.volume / 1e4).toFixed(1)}万手` : '--';
+        return `<div style="font-size:12px">${esc(r.date)}</div>
           开 ${r.open.toFixed(pct)}　高 ${r.high.toFixed(pct)}<br/>
           低 ${r.low.toFixed(pct)}　收 <b style="color:${r.close >= r.open ? UP : DOWN}">${r.close.toFixed(pct)}</b><br/>
-          涨跌幅 ${(r.pct || 0).toFixed(2)}%　量 ${(r.volume / 1e4).toFixed(1)}万手`;
+          ${change.label} ${changeText}<br/>
+          ${change.referenceDate ? `对比 ${esc(change.referenceDate)}　` : ''}量 ${volumeText}`;
       },
     },
     legend: {
@@ -326,6 +354,7 @@ export function klineChart(el, rows, opts = {}) {
       ...maSeries,
       { name: 'VOL', type: 'bar', xAxisIndex: 1, yAxisIndex: 1, data: vols, barWidth: '62%' },
       ...subSeries,
+      ...(opts.overlaySeries || []),
     ],
   }, true);  // notMerge：切换指标时彻底替换旧系列
   return chart;

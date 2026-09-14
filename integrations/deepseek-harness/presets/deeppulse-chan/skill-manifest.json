@@ -1,0 +1,7 @@
+{
+  "name": "deeppulse-chan-analysis",
+  "version": "1.0.0",
+  "sha256": "0bfb37f0efbea9376f724635fe45a80c6d1dcc043c7a4719ccb6c68a2c486c8a",
+  "description": "解释深脉冻结的缠论结构，在明确选择买卖点推演时给出条件性买入与卖出参考。",
+  "path": "skills/deeppulse-chan-analysis/SKILL.md"
+}

@@ -1,9 +1,9 @@
 /* 深脉 DeepPulse — 情绪周期页 */
 
-import { api } from '../api.js?v=1.42.8';
-import { bus } from '../store.js?v=1.42.3';
-import { tempHistoryChart, ztIdxChart, hbarChart, distChart, intradayChart } from '../charts.js?v=1.42.3';
-import { esc, PHASE_COLORS, fmtPct, pctClass } from '../util.js?v=1.42.3';
+import { api } from '../api.js?v=2.5.14';
+import { bus } from '../store.js?v=2.5.14';
+import { tempHistoryChart, ztIdxChart, hbarChart, distChart, intradayChart } from '../charts.js?v=2.5.14';
+import { esc, PHASE_COLORS, fmtPct, pctClass } from '../util.js?v=2.5.14';
 
 let built = false;
 let bkAt = 0;
@@ -124,7 +124,7 @@ export function init(container) {
   container.querySelector('#em-prem-body').addEventListener('click', e => {
     const tr = e.target.closest('tr');
     if (tr && tr.dataset.code) {
-      document.querySelector('.nav-item[data-page="market"]').click();
+      document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'market' } }));
       document.dispatchEvent(new CustomEvent('open-quote', { detail: { code: tr.dataset.code, name: tr.dataset.name } }));
     }
   });

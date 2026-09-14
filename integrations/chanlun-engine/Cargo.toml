@@ -1,0 +1,12 @@
+[package]
+name = "deeppulse-chan-engine"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+chanlun_lean_lib = { path = "../../vendor/chanlun-engine/chanlun", features = ["guidao"] }
+
+[profile.release]
+strip = true
+lto = true

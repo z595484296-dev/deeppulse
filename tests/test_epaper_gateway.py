@@ -62,6 +62,10 @@ def sample_state(alert=None):
             'boundary': 'NO AUTO CONCLUSION',
         },
         'quality': {'tdx_status': 'connected', 'stale': False},
+        'qmt_signal': {
+            'status': 'ok', 'signal': 'NO_CROSS', 'regime': 'MA5_BELOW_MA20',
+            'ma5': 61.47, 'ma20': 63.022, 'ordersEnabled': False,
+        },
         'alert': alert,
     }
 
@@ -168,6 +172,13 @@ class FrameTests(unittest.TestCase):
         chart_right_edge = sum(
             self._is_black(frame, 569, y) for y in range(126, 460))
         self.assertGreaterEqual(chart_right_edge, 330)
+
+    def test_focus_layout_changes_when_qmt_signal_changes(self):
+        baseline = sample_state()
+        crossed = sample_state()
+        crossed['qmt_signal'] = dict(crossed['qmt_signal'], signal='CROSS_DOWN')
+        self.assertNotEqual(server.render_epaper_frame(baseline),
+                            server.render_epaper_frame(crossed))
 
     def test_focus_layout_has_market_fallback_when_indices_are_missing(self):
         state = sample_state()

@@ -1,34 +1,39 @@
 /* 深脉 DeepPulse — 应用主控：路由 / 轮询 / 顶栏 / 状态栏 */
 
-import { api } from './api.js?v=1.42.8';
-import { state, marketState, bus, emit, loadAlerts, markTriggered, syncProfile } from './store.js?v=1.42.3';
-import { esc, fmtPct, fmtPrice, pctClass, tradingState, toast } from './util.js?v=1.42.3';
+import { api } from './api.js?v=2.5.14';
+import { state, marketState, bus, emit, loadAlerts, markTriggered, syncProfile, refreshServiceDesk } from './store.js?v=2.5.14';
+import { esc, fmtPct, fmtPrice, pctClass, tradingState, toast } from './util.js?v=2.5.14';
 
-import * as pageOverview from './pages/overview.js?v=1.42.3';
-import * as pageEmotion from './pages/emotion.js?v=1.42.3';
-import * as pageMarket from './pages/market.js?v=1.42.3';
-import * as pageLadder from './pages/ladder.js?v=1.42.3';
-import * as pageWatch from './pages/watch.js?v=1.42.3';
-import * as pageStrategy from './pages/strategy.js?v=1.42.8';
-import * as pageEpaper from './pages/epaper.js?v=1.42.3';
-import * as pageDatasrc from './pages/datasrc.js?v=1.42.3';
-import * as pageAbout from './pages/about.js?v=1.42.3';
-import { createChatView, chatStore, ensureGreeting } from './chat.js?v=1.42.3';
-import { EMBEDDED, initBridge, exitToSession, applyTheme, askDeepSeek, setBridgeContextProvider } from './bridge.js?v=1.42.3';
-import { initOnboarding } from './onboarding.js?v=1.42.3';
-import { attentionContext, initAttentionCenter, publishAttention } from './attention-center.js?v=1.42.3';
-import { initAiProviderUi } from './ai-provider-ui.js?v=1.42.3';
+import * as pageOverview from './pages/overview.js?v=2.5.14';
+import * as pageEmotion from './pages/emotion.js?v=2.5.14';
+import * as pageMarket from './pages/market.js?v=2.5.14';
+import * as pageLadder from './pages/ladder.js?v=2.5.14';
+import * as pageWatch from './pages/watch.js?v=2.5.14';
+import * as pageStrategy from './pages/strategy.js?v=2.5.14';
+import * as pageEpaper from './pages/epaper.js?v=2.5.14';
+import * as pageDatasrc from './pages/datasrc.js?v=2.5.14';
+import * as pageAbout from './pages/about.js?v=2.5.14';
+import { createChatView, chatStore, ensureGreeting, reconcileChatActions, setResearchChatContext } from './chat.js?v=2.5.14';
+import { createChanExplainView } from './chan-explain-view.js?v=2.5.14';
+import { EMBEDDED, initBridge, exitToSession, applyTheme, askDeepSeek, setBridgeContextProvider } from './bridge.js?v=2.5.14';
+import { initOnboarding } from './onboarding.js?v=2.5.14';
+import { applyAttentionTriageSnapshot, attentionContext, initAttentionCenter, publishAttention } from './attention-center.js?v=2.5.14';
+import { initAiProviderUi } from './ai-provider-ui.js?v=2.5.14';
+import {
+  parseRoute, routeForView, sectionForView, titleForView, contextItemsForView,
+  VIEW_LABELS,
+} from './navigation-v2.js?v=2.5.14';
 
 const PAGES = {
-  overview: { title: '总览', mod: pageOverview, freq: 'emotion' },
+  overview: { title: '今日', mod: pageOverview, freq: 'emotion' },
   emotion: { title: '情绪周期', mod: pageEmotion, freq: 'emotion' },
   market: { title: '行情', mod: pageMarket, freq: 'none' },
   ladder: { title: '涨停梯队', mod: pageLadder, freq: 'ladder' },
-  watch: { title: '自选', mod: pageWatch, freq: 'none' },
-  strategy: { title: '策略', mod: pageStrategy, freq: 'emotion' },
-  epaper: { title: '墨水屏', mod: pageEpaper, freq: 'manual' },
-  datasrc: { title: '数据源', mod: pageDatasrc, freq: 'manual' },
-  about: { title: '关于我', mod: pageAbout, freq: 'none' },
+  watch: { title: '关注', mod: pageWatch, freq: 'none' },
+  strategy: { title: '研究', mod: pageStrategy, freq: 'emotion' },
+  epaper: { title: '显示设备', mod: pageEpaper, freq: 'manual' },
+  datasrc: { title: '数据与 AI', mod: pageDatasrc, freq: 'manual' },
+  about: { title: '关于深脉', mod: pageAbout, freq: 'none' },
 };
 
 let currentPage = 'overview';
@@ -44,13 +49,32 @@ const moves = [];          // [{t, type, text}]
 const $ = (sel) => document.querySelector(sel);
 
 /* ---------------- 路由 ---------------- */
-function goto(page, force = false) {
+function renderSectionTabs(page) {
+  const host = $('#section-tabs');
+  const items = contextItemsForView(page);
+  host.hidden = items.length === 0;
+  host.innerHTML = items.map(item => item.page
+    ? `<a class="section-tab nav-route${item.page === page ? ' active' : ''}" href="#${routeForView(item.page)}" data-page="${item.page}"${item.page === page ? ' aria-current="page"' : ''}>${item.label}</a>`
+    : `<button type="button" class="section-tab" data-settings-action="${item.action}">${item.label}</button>`).join('');
+}
+
+function updateWhaleContext(page) {
+  const context = $('#mxc-context');
+  if (!context) return;
+  const dataDate = state.emotion?.date || state.emotion?.asOf || state.lastUpdate || '';
+  context.textContent = `正在查看：${titleForView(page)}${dataDate ? ` · 数据 ${String(dataDate).slice(0, 16)}` : ''}`;
+}
+
+function goto(target, force = false) {
+  const resolved = parseRoute(target);
+  const page = resolved.page;
   if (!PAGES[page]) return;
   if (currentPage === page && !force) return;
   currentPage = page;
   document.body.dataset.page = page;
-  document.querySelectorAll('.nav-item').forEach(n => {
-    const active = n.dataset.page === page;
+  const section = sectionForView(page);
+  document.querySelectorAll('#nav .nav-item').forEach(n => {
+    const active = n.dataset.section === section;
     n.classList.toggle('active', active);
     if (active) n.setAttribute('aria-current', 'page');
     else n.removeAttribute('aria-current');
@@ -58,9 +82,15 @@ function goto(page, force = false) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   const el = $('#page-' + page);
   el.classList.add('active');
-  $('#page-title').textContent = PAGES[page].title;
+  $('#page-title').textContent = titleForView(page);
+  renderSectionTabs(page);
+  updateWhaleContext(page);
+  document.dispatchEvent(new CustomEvent('deeppulse-context', {
+    detail: { page, section, route: routeForView(page), title: titleForView(page) },
+  }));
   PAGES[page].mod.init(el);
-  if (location.hash !== '#' + page) history.replaceState(null, '', '#' + page);
+  const canonicalHash = '#' + routeForView(page);
+  if (location.hash !== canonicalHash) history.replaceState(null, '', canonicalHash);
   pushDataToPage(page);
 }
 
@@ -89,6 +119,9 @@ async function navigateAttentionTarget(target, group) {
     target, groupId: group?.id || target.attentionId, attentionId: target.attentionId,
     disposition: group?.disposition || null,
   };
+  if (target.entityType === 'attention_digest') {
+    return requestTargetFocus('attention-digest-open', { ...detail, batchId: target.entityId });
+  }
   if (target.entityType === 'research_workflow') {
     return requestTargetFocus('research-workflow-open', { ...detail, workflowId: target.entityId, runId: target.runId });
   }
@@ -144,9 +177,14 @@ function currentHarnessContext() {
     date: s.date, temp: s.temp, phase: s.phase,
     coverage: s.coverage, confidence: s.confidence,
   }));
+  const activeResearchTask = state.cockpit?.continuity?.resumeTask?.taskResult
+    || state.cockpit?.nudge?.taskResult
+    || null;
   return {
     page: currentPage,
-    pageTitle: PAGES[currentPage] ? PAGES[currentPage].title : currentPage,
+    section: sectionForView(currentPage),
+    route: routeForView(currentPage),
+    pageTitle: titleForView(currentPage),
     asOf: state.lastUpdate ? new Date(state.lastUpdate).toISOString() : null,
     selectedSecurity: marketState.code ? {
       code: marketState.code, name: marketState.name,
@@ -275,6 +313,8 @@ function currentHarnessContext() {
       automaticGoalInference: state.cockpit.automaticGoalInference === true,
       automaticTradingActions: state.cockpit.automaticTradingActions === true,
     } : null,
+    // 独立保留当前研究结果，避免完整驾驶舱上下文被压缩时丢失用户正在追问的任务。
+    activeResearchTask,
     researchMemory: state.researchMemory ? {
       modelVersion: state.researchMemory.modelVersion,
       summary: state.researchMemory.summary,
@@ -573,22 +613,10 @@ async function pollAlerts() {
   for (const al of pending) {
     try {
       const q = await api.quote(al.code);
-      if (al.dir === 'up' && q.price >= al.price) {
-        markTriggered(al.id);
-        publishAttention({
-          id: `price:${al.id}`, kind: 'price', priority: 'high', delivery: 'immediate', page: 'watch',
-          title: `${al.name || al.code} 已上破 ${al.price}`,
-          detail: `现价 ${q.price.toFixed(2)}，这是你亲自设置的价格条件。`,
-          reason: `你为 ${al.name || al.code} 设置了上破 ${al.price} 的提醒`,
-        });
-      } else if (al.dir === 'down' && q.price <= al.price) {
-        markTriggered(al.id);
-        publishAttention({
-          id: `price:${al.id}`, kind: 'price', priority: 'high', delivery: 'immediate', page: 'watch',
-          title: `${al.name || al.code} 已下破 ${al.price}`,
-          detail: `现价 ${q.price.toFixed(2)}，这是你亲自设置的价格条件。`,
-          reason: `你为 ${al.name || al.code} 设置了下破 ${al.price} 的提醒`,
-        });
+      if ((al.dir === 'up' && q.price >= al.price)
+          || (al.dir === 'down' && q.price <= al.price)) {
+        const result = await markTriggered(al.id);
+        if (result?.triggered) await syncProfile();
       }
     } catch { /* 单只失败不影响其他 */ }
   }
@@ -627,8 +655,7 @@ async function pollHypotheses() {
 
 async function pollResearchCockpit() {
   try {
-    state.cockpit = await api.researchCockpit();
-    emit('research-cockpit', state.cockpit);
+    await refreshServiceDesk();
   } catch { /* 驾驶舱聚合失败不影响底层研究记录 */ }
 }
 
@@ -764,17 +791,23 @@ async function boot() {
     }
     const found = await navigateAttentionTarget(target, { id: attentionId, target });
     if (!found) {
+      // 摘要处理器已打开提醒中心并给出“已归档”的准确说明，不再触发第二次泛化查找。
+      if (target.entityType === 'attention_digest') return;
       document.dispatchEvent(new CustomEvent('attention-open', { detail: { id: attentionId } }));
       toast('没有找到对应对象，已为你打开提醒中心；该事项不会被误记为已打开', 'err', 6000);
       return;
     }
+    // 摘要只是投递容器：打开或展开摘要不能把任何成员误记为已查看。
+    if (target.entityType === 'attention_digest') return;
     try {
       const result = await api.mutateAttentionTriage(attentionId, 'open', null, 'desktop-deeplink', target.fingerprint);
-      await syncProfile();
+      applyAttentionTriageSnapshot(result.triage);
       const next = (result.triage?.groups || []).find(row => String(row.id) === attentionId);
       bus.dispatchEvent(new CustomEvent('attention-disposition', {
         detail: { groupId: attentionId, disposition: next?.disposition, target: next?.target || target },
       }));
+      syncProfile().catch(() => toast('已记录查看状态；本机档案稍后会自动重试同步', 'err', 5000));
+      pollResearchCockpit();
     } catch (error) {
       toast(error.message || '已定位目标，但处置回执暂未同步', 'err', 5000);
     }
@@ -785,42 +818,431 @@ async function boot() {
     if (!result.ok) toast('本端已记录，但本机档案同步失败；请检查服务后重试', 'err', 6000);
   });
 
-  document.querySelectorAll('.nav-item').forEach(n => {
-    n.addEventListener('click', e => {
-      e.preventDefault();
-      goto(n.dataset.page);
-    });
+  document.addEventListener('click', e => {
+    const route = e.target.closest('.nav-route');
+    if (!route) return;
+    e.preventDefault();
+    goto(route.dataset.page || route.getAttribute('href'));
+  });
+
+  $('#section-tabs').addEventListener('click', e => {
+    const action = e.target.closest('[data-settings-action]')?.dataset.settingsAction;
+    if (action === 'notifications') $('#btn-attention')?.click();
+    if (action === 'services') {
+      goto('overview');
+      setTimeout(() => $('#ov-service-manage')?.click(), 80);
+    }
   });
 
   window.addEventListener('hashchange', () => {
-    const p = location.hash.slice(1);
-    if (PAGES[p]) goto(p);
+    goto(location.hash);
   });
 
-  // ---- 蚂小财：全局调度事件（对话里一句话跳页/刷数据） ----
+  // ---- 鲸小财：全局调度事件（对话里一句话跳页/刷数据） ----
   document.addEventListener('nav', e => {
     if (e.detail && e.detail.page) goto(e.detail.page);
   });
   document.addEventListener('refresh-all', () => {
     pollEmotion(); pollIndices(); pollNews();
   });
+  document.addEventListener('whale-view-open', e => {
+    const view = e.detail?.view;
+    if (view === 'attention' || view === 'notifications') {
+      const returnFocus = e.detail?.returnFocus;
+      closeDrawerAfterNavigation();
+      document.dispatchEvent(new CustomEvent('attention-center-open', {
+        detail: { returnFocus, returnToWhale: Boolean(returnFocus) },
+      }));
+      return;
+    }
+    if (view === 'research_new' || view === 'research_review' || view === 'research_advanced') {
+      goto('strategy', true);
+      const researchView = view === 'research_review' ? 'review' : view === 'research_advanced' ? 'advanced' : 'tasks';
+      document.dispatchEvent(new CustomEvent('research-view-open', { detail: { view: researchView } }));
+      if (view === 'research_new') $('#st-new-research')?.click();
+      return;
+    }
+    if (view === 'services') {
+      const returnFocus = e.detail?.returnFocus;
+      closeDrawerAfterNavigation();
+      goto('overview', true);
+      setTimeout(() => document.dispatchEvent(new CustomEvent('service-center-open', {
+        detail: { returnFocus },
+      })), 80);
+      return;
+    }
+    if (view === 'ai_provider') {
+      document.dispatchEvent(new CustomEvent('ai-provider-open'));
+      return;
+    }
+    if (view === 'display') {
+      goto('epaper', true);
+      return;
+    }
+    if (view === 'data_health' || view === 'diagnostics') {
+      goto('datasrc', true);
+      $('#ds-diagnostics')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  });
 
-  // ---- 蚂小财：全局抽屉 ----
+  // ---- 鲸小财：全局命令台 ----
   const drawer = $('#mxc-drawer');
   const fab = $('#mxc-fab');
+  const nudgeEl = $('#mxc-nudge');
+  const taskEl = $('#mxc-task');
+  const chatEl = $('#mxc-body');
+  const chanEl = document.createElement('section');
+  chanEl.className = 'chan-explain-view';
+  chanEl.hidden = true;
+  drawer.appendChild(chanEl);
+  let drawerView = 'chat';
+  const chanView = createChanExplainView(chanEl, api, {
+    onBack: () => showChat(),
+  });
+  const chanReturn = document.createElement('button');
+  chanReturn.type = 'button';
+  chanReturn.className = 'btn ghost chan-explain-return';
+  chanReturn.textContent = '返回上次结构解释';
+  chanReturn.hidden = true;
+  drawer.insertBefore(chanReturn, chatEl);
   $('#mxc-body').innerHTML = '';
-  const chatView = createChatView($('#mxc-body'));
+  let chatView = null;
+  let activeNudge = null;
+  let activeTask = null;
+  let selectedTask = null;
   let drawerOpen = false;
-  const toggleDrawer = (open) => {
+  const requestId = prefix => globalThis.crypto?.randomUUID?.()
+    || `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  const ensureChatView = () => {
+    if (!chatView) chatView = createChatView(chatEl);
+    return chatView;
+  };
+  const showChat = () => {
+    drawerView = 'chat';
+    chanEl.hidden = true;
+    chanReturn.hidden = !chanView.hasSnapshot();
+    $('#mxc-context').hidden = false;
+    taskEl.hidden = true;
+    chatEl.hidden = false;
+    ensureChatView();
+    ensureGreeting();
+  };
+  const nudgeKindLabel = nudge => nudge?.taskResult ? '研究结果' : ({
+    attention: '重要提醒', hypothesis: '待复盘', workflow: '研究到期',
+  })[nudge?.kind] || '待处理';
+  const normalizeWhaleTask = (task, isNudge = false) => task ? ({
+    ...task,
+    itemId: task.itemId || task.taskKey,
+    taskKey: task.taskKey || task.itemId,
+    fingerprint: task.fingerprint || null,
+    stateFingerprint: task.stateFingerprint || null,
+    isNudge,
+  }) : null;
+  const currentWhaleTask = () => {
+    if (activeNudge?.taskResult) return { task: activeNudge, role: 'result', label: '研究结果' };
+    if (activeTask) return { task: activeTask, role: 'continuity', label: '继续任务' };
+    if (activeNudge) return { task: activeNudge, role: 'nudge', label: '处理任务' };
+    if (selectedTask) return { task: selectedTask, role: 'selected', label: '查看任务' };
+    return { task: null, role: 'chat', label: '鲸小财' };
+  };
+  const formatNudgeTime = value => {
+    if (!value) return '时点见原始任务';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value).slice(0, 16);
+    return date.toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+  };
+  const renderWhaleNudge = cockpit => {
+    const nudge = cockpit?.nudge;
+    activeNudge = nudge && nudge.state === 'new' ? normalizeWhaleTask(nudge, true) : null;
+    const continuity = cockpit?.continuity;
+    if (continuity?.resumeTask && ['ready', 'changed'].includes(continuity.status)) {
+      activeTask = normalizeWhaleTask({ ...continuity.resumeTask, changed: continuity.status === 'changed' }, false);
+    } else if (['none', 'snoozed', 'source_closed', 'disabled'].includes(continuity?.status)) {
+      activeTask = null;
+    }
+    if (selectedTask && !(cockpit?.items || []).some(item => item.taskKey === selectedTask.taskKey)) {
+      selectedTask = null;
+    }
+    const duplicateOnToday = currentPage === 'overview' && activeNudge
+      && (cockpit?.focus || []).some(item => item.taskKey === activeNudge.taskKey);
+    nudgeEl.hidden = !activeNudge || duplicateOnToday;
+    const primary = currentWhaleTask();
+    const label = fab.querySelector('.mxc-fab-label');
+    if (label) label.textContent = primary.label;
+    fab.setAttribute('aria-label', primary.task ? `${primary.label}：${primary.task.title || '待处理事项'}` : '打开鲸小财');
+    if (!activeNudge) return;
+    $('#mxc-nudge-kind').textContent = nudgeKindLabel(activeNudge);
+    $('#mxc-nudge-title').textContent = activeNudge.title || '有一项需要你处理';
+  };
+  const targetForTask = nudge => {
+    if (nudge?.target) return nudge.target;
+    const item = (state.cockpit?.items || []).find(row => row.id === nudge?.itemId);
+    if (!item) return null;
+    if (item.sourceType === 'attention') return item.nextAction?.target || null;
+    if (item.sourceType === 'hypothesis') return {
+      page: 'strategy', entityType: 'research_hypothesis', entityId: item.sourceId, view: 'review',
+    };
+    if (item.sourceType === 'workflow') return {
+      page: 'strategy', entityType: 'research_workflow', entityId: item.sourceId, view: 'latest_result',
+    };
+    return null;
+  };
+  const attentionSourceIdForTask = task => {
+    if (!task || !['attention'].includes(task.sourceType || task.kind)) return null;
+    if (task.target?.entityType === 'attention_digest') return null;
+    const direct = String(task.sourceId || '').trim();
+    if (direct) return direct.slice(0, 160);
+    const itemId = String(task.itemId || '');
+    return itemId.startsWith('attention:') ? itemId.slice('attention:'.length, 180) : null;
+  };
+  const recordWhaleAttentionOpen = async (task, target) => {
+    const attentionId = attentionSourceIdForTask(task);
+    if (!attentionId) return null;
+    const result = await api.mutateAttentionTriage(
+      attentionId, 'open', null, EMBEDDED ? 'harness-whale' : 'standalone-whale', target.fingerprint);
+    applyAttentionTriageSnapshot(result.triage);
+    const next = (result.triage?.groups || []).find(row => String(row.id) === attentionId);
+    bus.dispatchEvent(new CustomEvent('attention-disposition', {
+      detail: { groupId: attentionId, disposition: next?.disposition, target: next?.target || target },
+    }));
+    const maintenance = await Promise.allSettled([syncProfile(), pollResearchCockpit()]);
+    if (maintenance.some(row => row.status === 'rejected')) {
+      toast('已记录查看状态；其余界面稍后会自动同步', 'err', 5000);
+    }
+    return result;
+  };
+  const closeDrawerAfterNavigation = () => {
+    const focusWasInside = drawer.contains(document.activeElement);
+    toggleDrawer(false);
+    if (!focusWasInside) return;
+    const page = $(`#page-${currentPage}`);
+    page?.setAttribute('tabindex', '-1');
+    page?.focus({ preventScroll: true });
+  };
+  const showTask = async nudge => {
+    if (!nudge) return;
+    drawerView = 'task';
+    chanEl.hidden = true;
+    chanReturn.hidden = true;
+    $('#mxc-context').hidden = false;
+    selectedTask = nudge;
+    chatEl.hidden = true;
+    taskEl.hidden = false;
+    const taskResult = nudge.taskResult || null;
+    const resultSummary = taskResult?.summary || {};
+    const readiness = taskResult?.readiness || {};
+    $('#mxc-task-kind').textContent = taskResult ? '研究结果' : nudgeKindLabel(nudge);
+    $('#mxc-task-state').textContent = taskResult
+      ? (Number(resultSummary.degradedSources || 0) || Number(resultSummary.gapCount || 0) ? '来源读取部分完成' : '来源读取完成')
+      : nudge.changed ? '任务有新变化' : '来自你的明确关注';
+    $('#mxc-task-title').textContent = nudge.title || '有一项需要处理';
+    $('#mxc-task-reason').textContent = taskResult
+      ? (readiness.headline || '这次研究的来源读取已经结束。')
+      : (nudge.reason || '这项任务已达到你预先设置的处理条件。');
+    const resultEl = $('#mxc-task-result');
+    resultEl.hidden = !taskResult;
+    resultEl.innerHTML = taskResult ? `<p>${esc(readiness.summary || '结果已经保存，等待你核对。')}</p>
+      <div class="mxc-result-metrics"><span><b>${Number(resultSummary.usableSources || 0)}/${Number(resultSummary.selectedSources || 0)}</b>来源可用</span><span><b>${Number(resultSummary.evidenceItems || 0)}</b>条候选证据</span><span><b>${Number(resultSummary.gapCount || 0)}</b>项缺口</span></div>
+      ${(taskResult.keyFacts || []).length ? `<ul>${taskResult.keyFacts.slice(0, 2).map(row => `<li><b>${esc(row.title || '事实线索')}</b><span>${esc(row.detail || '')}</span></li>`).join('')}</ul>` : ''}
+      ${(taskResult.limitations || []).length ? `<div class="mxc-result-gap"><b>先注意</b><span>${esc(taskResult.limitations[0])}</span></div>` : ''}` : '';
+    const evidence = nudge.evidence || {};
+    $('#mxc-task-meta').textContent = taskResult
+      ? `本次运行 ${formatNudgeTime(taskResult.dataAsOf)} · ${readiness.label || '待核对'} · 打开不代表研究问题成立`
+      : `状态核对于 ${formatNudgeTime(nudge.dataAsOf)} · 来源：${nudge.sourceLabel || '本机研究记录'} · ${evidence.status || '等待核对'}${evidence.available ? ` · ${evidence.available} 条候选依据` : ''}`;
+    $('#mxc-task-primary').textContent = taskResult ? '查看完整结果' : nudge.changed ? '先查看新状态' : (nudge.nextAction?.label || '查看详情');
+    $('#mxc-task-continue').textContent = taskResult ? '继续追问' : activeTask?.taskKey === nudge.taskKey ? '继续处理' : '继续这项任务';
+    $('#mxc-task-chat').hidden = Boolean(taskResult);
+    $('#mxc-task-boundary').textContent = taskResult
+      ? '来源读取完成不等于研究问题成立。继续追问只绑定这次已保存结果，真正发送问题时才会调用已授权的 DeepSeek；不会执行交易。'
+      : '查看和稍后都不会完成原任务。只有你点“继续这项任务”才会跨页面接力；仍不会调用外部 AI 或执行交易。';
+    $('#mxc-task-stop').hidden = activeTask?.taskKey !== nudge.taskKey;
+    taskEl.querySelectorAll('button').forEach(button => { button.disabled = false; });
+    $('#mxc-task-resume-preset').disabled = false;
+    drawer.classList.add('open');
+    drawer.setAttribute('aria-hidden', 'false');
+    fab.setAttribute('aria-expanded', 'true');
+    drawerOpen = true;
+    if (!nudge.isNudge || !nudge.fingerprint) return;
+    try {
+      const result = await api.mutateResearchCockpit('open_nudge', nudge.itemId, {
+        fingerprint: nudge.fingerprint,
+        clientRequestId: requestId('open'),
+        surface: EMBEDDED ? 'harness' : 'standalone',
+      });
+      state.cockpit = result.cockpit;
+      emit('research-cockpit', result.cockpit);
+    } catch (error) {
+      toast(error.message || '这项任务已变化，请刷新后再看', 'err', 5000);
+    }
+  };
+  const toggleDrawer = (open, preferTask = false) => {
     drawerOpen = open;
     drawer.classList.toggle('open', open);
     drawer.setAttribute('aria-hidden', String(!open));
     fab.setAttribute('aria-expanded', String(open));
-    if (open) ensureGreeting();
+    if (!open) return;
+    reconcileChatActions();
+    const primary = currentWhaleTask();
+    if (preferTask && primary.task) showTask(primary.task);
+    else showChat();
   };
-  fab.addEventListener('click', () => toggleDrawer(!drawerOpen));
+  const showChan = () => {
+    drawerView = 'chan';
+    chanReturn.hidden = true;
+    taskEl.hidden = true;
+    chatEl.hidden = true;
+    // The ordinary context label follows current quotes. It must not label a frozen reply.
+    $('#mxc-context').hidden = true;
+    chanEl.hidden = false;
+    drawer.classList.add('open');
+    drawer.setAttribute('aria-hidden', 'false');
+    fab.setAttribute('aria-expanded', 'true');
+    drawerOpen = true;
+  };
+  chanReturn.addEventListener('click', showChan);
+  fab.addEventListener('click', () => {
+    if (!drawerOpen && drawerView === 'chan' && chanView.hasSnapshot()) showChan();
+    else toggleDrawer(!drawerOpen, true);
+  });
+  $('#mxc-nudge-open').addEventListener('click', () => showTask(activeNudge));
   $('#mxc-close').addEventListener('click', () => toggleDrawer(false));
-  document.addEventListener('open-assistant', () => toggleDrawer(true));
+  chanEl.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return;
+    event.preventDefault();
+    event.stopPropagation();
+    toggleDrawer(false);
+    fab.focus({ preventScroll: true });
+  });
+  document.addEventListener('whale-focus-return', e => {
+    toggleDrawer(true);
+    const target = e.detail?.target;
+    setTimeout(() => (target?.isConnected ? target : fab).focus({ preventScroll: true }), 0);
+  });
+  $('#mxc-task-chat').addEventListener('click', () => {
+    if (selectedTask?.taskResult) setResearchChatContext(selectedTask.taskResult);
+    showChat();
+  });
+  $('#mxc-task-snooze').addEventListener('click', async () => {
+    if (!selectedTask) return;
+    const button = $('#mxc-task-snooze');
+    button.disabled = true;
+    try {
+      const preset = $('#mxc-task-resume-preset').value;
+      const surface = EMBEDDED ? 'harness' : 'standalone';
+      const result = selectedTask.isNudge
+        ? await api.mutateResearchCockpit('snooze_nudge', selectedTask.itemId, {
+            fingerprint: selectedTask.fingerprint, clientRequestId: requestId('snooze'),
+            resumePreset: preset, surface,
+          })
+        : await api.mutateResearchCockpit('set_task_preference', selectedTask.taskKey, {
+            stateFingerprint: selectedTask.stateFingerprint, clientRequestId: requestId('snooze'),
+            patch: { snoozePreset: preset }, surface,
+          });
+      state.cockpit = result.cockpit;
+      emit('research-cockpit', result.cockpit);
+      $('#mxc-task-meta').textContent = `已稍后至 ${formatNudgeTime(result.receipt?.snoozedUntil)}；原研究任务没有被完成或修改。`;
+      taskEl.querySelectorAll('button').forEach(control => { control.disabled = true; });
+      $('#mxc-task-resume-preset').disabled = true;
+      toast(preset === 'one_hour' ? '已安排 1 小时后再看；原任务仍保留' : '已安排明天 9:00 再看；原任务仍保留', 'ok');
+    } catch (error) {
+      button.disabled = false;
+      toast(error.message || '稍后处理失败，请重试', 'err');
+    }
+  });
+  $('#mxc-task-primary').addEventListener('click', async () => {
+    if (!selectedTask) return;
+    const button = $('#mxc-task-primary');
+    const originalLabel = button.textContent;
+    const target = targetForTask(selectedTask);
+    if (!target) {
+      toast('目标已变化，请刷新后重试', 'err');
+      return;
+    }
+    button.disabled = true;
+    button.setAttribute('aria-busy', 'true');
+    button.textContent = '正在定位…';
+    try {
+      const found = await navigateAttentionTarget(target, { id: selectedTask.itemId, target });
+      if (!found) throw new Error('没有找到对应对象，原任务不会被误记为已查看');
+      const receipt = await recordWhaleAttentionOpen(selectedTask, target);
+      $('#mxc-action-status').textContent = receipt ? '已查看这项提醒，仍待你处理。' : '已打开对应内容。';
+      closeDrawerAfterNavigation();
+      toast(receipt ? '已查看，事项仍保留为待处理' : '已打开对应内容', 'ok');
+    } catch (error) {
+      button.disabled = false;
+      button.removeAttribute('aria-busy');
+      button.textContent = originalLabel;
+      $('#mxc-action-status').textContent = `未能打开：${error.message || '目标暂不可用'}。原任务仍保持待处理。`;
+      toast(error.message || '定位失败，原任务不会被误记为已查看', 'err', 5000);
+    }
+  });
+  $('#mxc-task-continue').addEventListener('click', async () => {
+    if (!selectedTask) return;
+    if (selectedTask.taskResult) {
+      setResearchChatContext(selectedTask.taskResult);
+      showChat();
+      toast('已带上这次研究结果；选择问题不会自动发送', 'ok');
+      return;
+    }
+    const target = targetForTask(selectedTask);
+    if (!target) return toast('目标已变化，请刷新后重试', 'err');
+    const found = await navigateAttentionTarget(target, { id: selectedTask.itemId, target });
+    if (!found) return toast('没有找到对应对象，未开启任务接力', 'err', 5000);
+    try {
+      const result = await api.mutateResearchCockpit('activate_task', selectedTask.taskKey, {
+        stateFingerprint: selectedTask.stateFingerprint,
+        clientRequestId: requestId('activate'),
+        surface: EMBEDDED ? 'harness' : 'standalone',
+      });
+      state.cockpit = result.cockpit;
+      activeTask = normalizeWhaleTask(result.cockpit?.continuity?.resumeTask || selectedTask, false);
+      emit('research-cockpit', result.cockpit);
+      toggleDrawer(false);
+      toast('已记住这项任务，下次打开会继续接力', 'ok');
+    } catch (error) {
+      toast(error.message || '任务已变化，请重新打开后继续', 'err', 5000);
+    }
+  });
+  $('#mxc-task-stop').addEventListener('click', async () => {
+    if (!selectedTask || activeTask?.taskKey !== selectedTask.taskKey) return;
+    try {
+      const result = await api.mutateResearchCockpit('clear_active_task', selectedTask.taskKey, {
+        clientRequestId: requestId('clear'), surface: EMBEDDED ? 'harness' : 'standalone',
+      });
+      state.cockpit = result.cockpit;
+      activeTask = null;
+      emit('research-cockpit', result.cockpit);
+      $('#mxc-task-stop').hidden = true;
+      toast('已结束接力，原研究任务仍保留', 'ok');
+    } catch (error) {
+      toast(error.message || '结束接力失败，请重试', 'err');
+    }
+  });
+  bus.addEventListener('research-cockpit', event => renderWhaleNudge(event.detail));
+  document.addEventListener('deeppulse-context', () => renderWhaleNudge(state.cockpit));
+  renderWhaleNudge(state.cockpit);
+  document.addEventListener('open-assistant', () => toggleDrawer(true, false));
+  document.addEventListener('whale-chan-open', event => {
+    if (!event.detail?.snapshot) return;
+    showChan();
+    chanView.open(event.detail.snapshot);
+  });
+  document.addEventListener('whale-task-open', event => {
+    const task = normalizeWhaleTask(event.detail?.task, event.detail?.task?.isNudge === true);
+    if (task) showTask(task);
+  });
+  document.addEventListener('whale-command', event => {
+    const text = String(event.detail?.text || '').trim().slice(0, 180);
+    setResearchChatContext(null);
+    toggleDrawer(true, false);
+    if (text) ensureChatView().send(text);
+  });
+  document.addEventListener('open-quote', e => {
+    const code = e.detail?.code || '';
+    const name = e.detail?.name || code;
+    const context = $('#mxc-context');
+    if (context && code) context.textContent = `正在查看：${name} ${code} · 个股详情`;
+  });
   // 大脑状态（DeepSeek 云端 / 本地智脑兜底）
   api.brain().then(b => {
     const el = $('#mxc-brain');
@@ -837,8 +1259,8 @@ async function boot() {
   document.body.appendChild(banner);
 
   // ---- 快捷键体系 + 帮助面板 ----
-  const PAGE_KEYS = ['overview', 'emotion', 'market', 'ladder', 'watch', 'strategy', 'epaper', 'datasrc', 'about'];
-  const PAGE_NAMES = { overview: '总览', emotion: '情绪周期', market: '行情', ladder: '涨停梯队', watch: '自选', strategy: '策略', epaper: '墨水屏', datasrc: '数据源', about: '关于我' };
+  const PAGE_KEYS = ['overview', 'emotion', 'watch', 'strategy'];
+  const PAGE_NAMES = { overview: '今日', emotion: '市场', watch: '关注', strategy: '研究' };
   const helpEl = document.createElement('div');
   helpEl.id = 'help-overlay';
   helpEl.innerHTML = `
@@ -847,8 +1269,10 @@ async function boot() {
       <div class="help-grid">
         ${PAGE_KEYS.map((k, i) => `<div class="help-row"><kbd>${i + 1}</kbd><span>切换到${PAGE_NAMES[k]}</span></div>`).join('')}
         <div class="help-row"><kbd>?</kbd><span>打开/关闭本面板</span></div>
-        <div class="help-row"><kbd>Esc</kbd><span>关闭面板/蚂小财抽屉</span></div>
-        <div class="help-row"><kbd>/</kbd><span>聚焦行情搜索</span></div>
+        <div class="help-row"><kbd>Esc</kbd><span>关闭面板/鲸小财命令台</span></div>
+        <div class="help-row"><kbd>Ctrl J</kbd><span>打开鲸小财</span></div>
+        <div class="help-row"><kbd>Ctrl K</kbd><span>搜索股票或主题</span></div>
+        <div class="help-row"><kbd>/</kbd><span>聚焦个股搜索</span></div>
       </div>
       <div class="help-tip">💡 在会话里提到深脉链接，点击可直接打开工作台对应页面</div>
     </div>`;
@@ -858,6 +1282,12 @@ async function boot() {
     const tag = (e.target.tagName || '').toLowerCase();
     const typing = tag === 'input' || tag === 'textarea' || (e.target.isContentEditable);
     if (typing) return;
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'j') {
+      e.preventDefault(); toggleDrawer(true); return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+      e.preventDefault(); goto('market'); setTimeout(() => $('#mk-search')?.focus(), 80); return;
+    }
     if (e.key === 'Escape') {
       if (helpEl.classList.contains('show')) helpEl.classList.remove('show');
       else if (drawerOpen) toggleDrawer(false);
@@ -870,9 +1300,17 @@ async function boot() {
       if (inp) { goto('market'); setTimeout(() => inp.focus(), 80); }
       return;
     }
-    if (e.key >= '1' && e.key <= '9' && !e.ctrlKey && !e.altKey && !e.metaKey) {
+    if (e.key >= '1' && e.key <= '4' && !e.ctrlKey && !e.altKey && !e.metaKey) {
       goto(PAGE_KEYS[Number(e.key) - 1]);
     }
+  });
+
+  const openSettings = () => goto('datasrc');
+  $('#btn-settings')?.addEventListener('click', openSettings);
+  $('#btn-sidebar-settings')?.addEventListener('click', openSettings);
+  $('#btn-search')?.addEventListener('click', () => {
+    goto('market');
+    setTimeout(() => $('#mk-search')?.focus(), 80);
   });
 
   $('#btn-refresh').addEventListener('click', async () => {
@@ -999,7 +1437,7 @@ async function boot() {
     toast('本机档案暂未同步，将继续使用当前端数据', 'err', 5000);
   }
 
-  goto(location.hash.slice(1) || 'overview', true);
+  goto(location.hash || 'today', true);
   await Promise.allSettled([pollEmotion(), pollIndices(), pollNews(), pollEventImpact(), pollHypotheses(), pollResearchCockpit(), pollResearchMemory(), pollResearchWorkflows(), pollResearchSuggestions()]);
   booted = true;
   schedule();

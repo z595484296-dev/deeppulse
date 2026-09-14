@@ -1,28 +1,422 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { cleanup, render, waitFor } from '@testing-library/react'
+import { act, cleanup, render, waitFor } from '@testing-library/react'
 import { Context } from '@deepseek-ai/cordis'
 import {
   completedHarnessReply, DeepPulseView, formatDeepPulseGeneratePrompt, formatDeepPulsePrompt, harnessSnapshotCursor,
-  navOfHash, normalizeDeepPulseAsk,
+  navOfHash, normalizeDeepPulseAsk, createChanHarnessController,
 } from '../src/DeepPulseOverlay.tsx'
 
 const ENTRY_PATH = '/deeppulse/index.html'
 const ENTRY_MARKER = '<meta name="dsh-deeppulse-entry" content="workbench">'
 
+const chanRequest = (requestId = 'chan-request-00000001') => ({ type: 'dp-chan-generate', version: 1,
+  confirmed: true, requestId, snapshotId: 'a'.repeat(64), prompt: 'FROZEN_CHAN_ONLY' })
+function chanServices() {
+  const ctx = new Context(), events: string[] = [], subscribers = new Set<() => void>()
+  const byId: Record<string, { agentPreset?: string }> = {}
+  let snapshot: { nodes: unknown[]; turnEnds: Map<number, number> } = { nodes: [], turnEnds: new Map() }
+  const face = {
+    getSnapshot: vi.fn(() => snapshot),
+    subscribe: vi.fn((fn: () => void) => { subscribers.add(fn); return () => { subscribers.delete(fn) } }),
+    rename: vi.fn(async (_title: string) => { events.push('rename'); return { ok: true } }),
+    prompt: vi.fn(async (_content: unknown, _mode: string) => { events.push('prompt'); return { ok: true } }),
+  }
+  const currentPrompt = vi.fn(() => { throw new Error('current chat must not be used') })
+  const sessions = {
+    create: vi.fn(async (opts: { sessionId: string; agentPreset: string }) => {
+      events.push('create'); byId[opts.sessionId] = { agentPreset: opts.agentPreset }; return opts.sessionId
+    }),
+    prepare: vi.fn(async (_id: string) => { events.push('prepare') }),
+    open: vi.fn(),
+    binding: vi.fn((id: string) => ({ session: id === 'current-chat' ? { prompt: currentPrompt } : face })),
+    list: { getSnapshot: vi.fn(() => ({ current: 'current-chat', byId })) },
+  }
+  const presets = vi.fn(async () => ({ result: { ok: true, value: { presets: [{ id: 'deeppulse-chan' }] } } }))
+  const models = vi.fn(async (_value: { sessionId: string }) => {
+    events.push('models'); return { result: { ok: true, value: { routable: true, current: { provider: 'synthetic', model: 'test-only' } } } }
+  })
+  const removeSessions = ctx.provide('sessions', sessions)
+  ctx.provide('connection', { api: { agentPresets: { list: presets }, sessions: { models } } })
+  const publish = (nodes: unknown[], ends: Array<[number, number]> = []) => {
+    snapshot = { nodes, turnEnds: new Map(ends) }; subscribers.forEach(fn => fn())
+  }
+  const finish = (prompt = 'FROZEN_CHAN_ONLY', reply = 'SYNTHETIC_RESULT') => publish([
+    { kind: 'user', seq: 1, content: [{ type: 'text', text: prompt }] },
+    { kind: 'assistant', seq: 2, turn: 1, blocks: [{ kind: 'text', text: reply }] },
+  ], [[1, 3]])
+  return { ctx, events, face, sessions, currentPrompt, presets, models, publish, finish, subscribers, byId, removeSessions }
+}
+
+describe('dedicated Chan Harness controller', () => {
+  it('status checks the dedicated preset without creating, preparing, prompting or reading models/current chat', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx)
+    expect(await controller.status()).toMatchObject({ ready: true, revision: 'chan-harness-v2' })
+    expect(h.presets).toHaveBeenCalledWith({})
+    expect(h.sessions.create).not.toHaveBeenCalled()
+    expect(h.sessions.prepare).not.toHaveBeenCalled()
+    expect(h.face.prompt).not.toHaveBeenCalled()
+    expect(h.models).not.toHaveBeenCalled()
+    expect(h.sessions.list.getSnapshot).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it('creates the owned preset, prepares it in background, fixes title then reads models and prompts only its face', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest(), progress = vi.fn()
+    const result = controller.generate(request, progress)
+    await waitFor(() => expect(h.face.prompt).toHaveBeenCalledOnce())
+    const sessionId = 'dp-chan-' + request.requestId
+    expect(h.sessions.create).toHaveBeenCalledWith({ agentPreset: 'deeppulse-chan', sessionId })
+    expect(h.sessions.prepare).toHaveBeenCalledWith(sessionId)
+    expect(h.face.rename).toHaveBeenCalledWith('深脉 · 缠论快照解释')
+    expect(h.models).toHaveBeenCalledWith({ sessionId })
+    expect(h.events).toEqual(['create', 'prepare', 'rename', 'models', 'prompt'])
+    expect(h.face.prompt).toHaveBeenCalledWith([{ type: 'text', text: request.prompt }], 'queue')
+    expect(h.sessions.open).not.toHaveBeenCalled()
+    expect(h.sessions.list.getSnapshot).toHaveBeenCalledTimes(2)
+    expect(h.sessions.binding).not.toHaveBeenCalledWith('current-chat')
+    expect(h.currentPrompt).not.toHaveBeenCalled()
+    expect(progress).toHaveBeenCalledWith({ sessionId, model: 'synthetic:test-only' })
+    h.finish()
+    expect(await result).toMatchObject({ ok: true, reply: 'SYNTHETIC_RESULT', sessionId, model: 'synthetic:test-only' })
+    expect(h.subscribers.size).toBe(0)
+    controller.dispose()
+  })
+
+  it('must wait for matching turn/end, even if an early fill envelope is closed', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    let settled = false
+    const result = controller.generate(request).then(value => { settled = true; return value })
+    await waitFor(() => expect(h.face.prompt).toHaveBeenCalledOnce())
+    const nodes = [{ kind: 'user', seq: 1, content: [{ type: 'text', text: request.prompt }] },
+      { kind: 'assistant', seq: 2, turn: 1, blocks: [{ kind: 'text', text: '<deeppulse_fill>完整候选</deeppulse_fill>' }] }]
+    h.publish(nodes)
+    await Promise.resolve(); expect(settled).toBe(false)
+    h.publish(nodes, [[99, 3]])
+    await Promise.resolve(); expect(settled).toBe(false)
+    h.publish(nodes, [[1, 4]])
+    expect(await result).toMatchObject({ ok: true })
+    controller.dispose()
+  })
+
+  it('deduplicates same identity and rejects reused IDs or overlapping different requests without extra calls', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    const first = controller.generate(request), duplicate = controller.generate({ ...request })
+    expect(duplicate).toBe(first)
+    expect(await controller.generate({ ...request, prompt: 'DIFFERENT' })).toMatchObject({ ok: false })
+    expect(await controller.generate({ ...request, snapshotId: 'b'.repeat(64) })).toMatchObject({ ok: false })
+    expect(await controller.generate(chanRequest('chan-request-00000002'))).toMatchObject({ ok: false })
+    await waitFor(() => expect(h.face.prompt).toHaveBeenCalledOnce())
+    h.finish(); const receipt = await first
+    expect(await controller.generate(request)).toEqual(receipt)
+    expect(h.sessions.create).toHaveBeenCalledOnce()
+    expect(h.face.prompt).toHaveBeenCalledOnce()
+    controller.dispose()
+  })
+
+  it.each(['user', 'assistant'])('rejects a pre-populated %s session without renaming, model reads or prompting', async kind => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    h.publish([{ kind, seq: 1 }])
+    expect(await controller.generate(request)).toMatchObject({ ok: false, sessionId: 'dp-chan-' + request.requestId })
+    expect(h.face.rename).not.toHaveBeenCalled()
+    expect(h.models).not.toHaveBeenCalled()
+    expect(h.face.prompt).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it.each(['rename', 'models', 'prompt'])('retains session receipt when %s fails, never retries and never touches current chat', async phase => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    if (phase === 'rename') h.face.rename.mockResolvedValue({ ok: false })
+    if (phase === 'models') h.models.mockRejectedValue(new Error('synthetic selection failure'))
+    if (phase === 'prompt') h.face.prompt.mockRejectedValue(new Error('synthetic accepted-or-failed'))
+    const failed = await controller.generate(request)
+    expect(failed).toMatchObject({ ok: false, sessionId: 'dp-chan-' + request.requestId })
+    expect(await controller.generate(request)).toEqual(failed)
+    expect(h.sessions.create).toHaveBeenCalledOnce()
+    expect(h.face.prompt).toHaveBeenCalledTimes(phase === 'prompt' ? 1 : 0)
+    expect(h.currentPrompt).not.toHaveBeenCalled()
+    expect(h.subscribers.size).toBe(0)
+    controller.dispose()
+  })
+
+  it('expires incomplete replies without automatic retry and keeps the owned session openable', async () => {
+    vi.useFakeTimers()
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    const result = controller.generate(request)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(h.face.prompt).toHaveBeenCalledOnce()
+    await vi.advanceTimersByTimeAsync(180001)
+    expect(await result).toMatchObject({ ok: false, sessionId: 'dp-chan-' + request.requestId })
+    expect(h.face.prompt).toHaveBeenCalledOnce()
+    expect(controller.open('current-chat')).toBe(false)
+    expect(controller.open('unknown-session')).toBe(false)
+    expect(controller.open('dp-chan-' + request.requestId)).toBe(true)
+    expect(h.sessions.open).toHaveBeenCalledExactlyOnceWith('dp-chan-' + request.requestId)
+    controller.dispose()
+    expect(controller.open('dp-chan-' + request.requestId)).toBe(false)
+  })
+
+  it('rejects malformed, unconfirmed or extra-context requests before creating a session', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx)
+    for (const value of [{ ...chanRequest(), confirmed: false }, { ...chanRequest(), prompt: ' ' },
+      { ...chanRequest(), requestId: 'short' }, { ...chanRequest(), snapshotId: 'bad' },
+      { ...chanRequest(), context: { currentQuote: 1 } }]) expect(await controller.generate(value)).toMatchObject({ ok: false })
+    expect(h.sessions.create).not.toHaveBeenCalled()
+    expect(h.face.prompt).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it.each(['missing-row', 'missing-preset', 'wrong-preset'])('fails closed when created session has %s and keeps its receipt', async kind => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    h.sessions.create.mockImplementation(async opts => {
+      if (kind !== 'missing-row') h.byId[opts.sessionId] = kind === 'missing-preset' ? {} : { agentPreset: 'standard' }
+      return opts.sessionId
+    })
+    const result = await controller.generate(request)
+    expect(result).toMatchObject({ ok: false, sessionId: 'dp-chan-' + request.requestId, error: expect.stringContaining('专用配置') })
+    expect(h.sessions.prepare).not.toHaveBeenCalled()
+    expect(h.face.prompt).not.toHaveBeenCalled()
+    expect(h.models).not.toHaveBeenCalled()
+    expect(controller.open('dp-chan-' + request.requestId)).toBe(true)
+    controller.dispose()
+  })
+
+  it('rechecks the owned preset after async preparation and model selection, before prompting', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    h.models.mockImplementation(async ({ sessionId }) => {
+      h.byId[sessionId] = { agentPreset: 'standard' }
+      return { result: { ok: true, value: { routable: true, current: { provider: 'synthetic', model: 'test-only' } } } }
+    })
+    expect(await controller.generate(request)).toMatchObject({ ok: false, sessionId: 'dp-chan-' + request.requestId,
+      error: expect.stringContaining('配置已变化') })
+    expect(h.sessions.list.getSnapshot).toHaveBeenCalledTimes(2)
+    expect(h.face.rename).toHaveBeenCalledOnce()
+    expect(h.models).toHaveBeenCalledOnce()
+    expect(h.face.prompt).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it('does not claim owned-session navigation succeeded when sessions service has disappeared', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx), request = chanRequest()
+    h.face.prompt.mockRejectedValue(new Error('synthetic failure'))
+    expect(await controller.generate(request)).toMatchObject({ sessionId: 'dp-chan-' + request.requestId })
+    h.removeSessions()
+    expect(controller.open('dp-chan-' + request.requestId)).toBe(false)
+    expect(h.sessions.open).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+
+  it('omits the optional sessionId when creation fails before a session exists', async () => {
+    const h = chanServices(), controller = createChanHarnessController(h.ctx)
+    h.sessions.create.mockRejectedValue(new Error('synthetic create failure'))
+    const result = await controller.generate(chanRequest())
+    expect(result).toMatchObject({ ok: false })
+    expect(Object.hasOwn(result, 'sessionId')).toBe(false)
+    expect(h.face.prompt).not.toHaveBeenCalled()
+    controller.dispose()
+  })
+})
+
 afterEach(() => {
   cleanup()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
   document.body.removeAttribute('data-ds-dark-theme')
 })
 
 function response(ok: boolean, body = '', json: unknown = {
-  data: { version: '1.42.8', capabilities: { proactive_target: 1, disposition_receipts: 1, observation_rules: 1, observation_rule_preview: 1, observation_rule_receipts: 1, research_suggestion_inbox: 1, research_suggestion_preview: 1, research_handoff: 1, research_search_handoff: 1, research_journey: 1, tdx_read_only: true, proactive_brief: 1, profile_brief_receipts: 1, attention_center: 1, profile_attention: 1, attention_learning: 1, attention_triage: 1, attention_center_only_boundary: 1, chat_answer_freshness: 1, chat_action_plan: 1, chat_action_receipts: 1, background_monitor: 1, market_routine: 1, routine_trial: 1, routine_trial_confirm: 1, routine_authorization_receipts: 1, akshare_enrichment: 1, akshare_research_snapshot: 1, akshare_research_packs: 1, akshare_interface_health: 1, source_lineage: 1, event_impact: 2, event_background_service: 1, event_relevance_learning: 1, event_relevance_preview: 1, event_relevance_delivery_filter: 1, research_hypotheses: 1, hypothesis_due_reminders: 1, hypothesis_evidence_candidates: 1, hypothesis_market_control: 1, unified_delivery: 1, desktop_system_notifications: 1, epaper_delivery_receipts: 1, notification_deep_links: 1, delivery_timeline: 1, product_diagnostics: 1, diagnostics_export: 1, desktop_heartbeat: 1, diagnostic_repairs: 1, diagnostic_history: 1, diagnostic_issue_template: 1, service_plan_preview: 1, service_plan_confirm: 1, routine_timeline: 1, routine_skip_pause: 1, routine_effectiveness: 1, routine_effect_suggestions: 1, routine_effect_undo: 1, research_cockpit: 1, research_priority_controls: 1, research_cockpit_context: 1, research_memory: 1, research_memory_controls: 1, research_memory_context: 1, research_workflows: 1, research_workflow_preview: 1, research_workflow_permissions: 1, research_result_cards: 3, research_technical_indicators: 1, research_template_parameters: 1, research_run_comparison: 1, research_workflow_lineage: 1, research_evidence_timeline: 1, research_watch: 1, ai_research_duty: 1, ai_research_job_receipts: 1, ai_research_budget: 1, ai_provider_trust_gate: 1, ai_provider_synthetic_verification: 1, ai_provider_secret_isolation: 1, ai_provider_service_authorization: 1, ai_draft_review_receipts: 1, ai_service_management: 1, ai_global_budget_gate: 1, ai_onboarding_journey: 1, epaper_research_workflow: 1, epaper_gateway: 1 } },
+  data: { version: '2.4.0', capabilities: { attention_digest_navigation: 1, delivery_digest_envelope: 1, research_result_return: 1, whale_research_result_context: 1, whale_research_followup_watch: 1, qmt_signal_bridge: 1, proactive_target: 1, disposition_receipts: 1, observation_rules: 1, observation_rule_preview: 1, observation_rule_receipts: 1, research_suggestion_inbox: 1, research_suggestion_preview: 1, research_handoff: 1, research_search_handoff: 1, research_journey: 1, tdx_read_only: true, proactive_brief: 1, profile_brief_receipts: 1, attention_center: 1, profile_attention: 1, attention_learning: 1, attention_triage: 1, attention_center_only_boundary: 1, chat_answer_freshness: 1, chat_action_plan: 1, chat_action_receipts: 1, chat_action_reconciliation: 1, background_monitor: 1, market_routine: 1, routine_trial: 1, routine_trial_confirm: 1, routine_authorization_receipts: 1, akshare_enrichment: 1, akshare_research_snapshot: 1, akshare_research_packs: 1, akshare_interface_health: 1, source_lineage: 1, event_impact: 2, event_background_service: 1, event_relevance_learning: 1, event_relevance_preview: 1, event_relevance_delivery_filter: 1, research_hypotheses: 1, hypothesis_due_reminders: 1, hypothesis_evidence_candidates: 1, hypothesis_market_control: 1, unified_delivery: 1, desktop_system_notifications: 1, epaper_delivery_receipts: 1, notification_deep_links: 1, delivery_timeline: 1, product_diagnostics: 1, diagnostics_export: 1, desktop_heartbeat: 1, diagnostic_repairs: 1, diagnostic_history: 1, diagnostic_issue_template: 1, service_plan_preview: 1, service_plan_confirm: 1, service_plan_action: 1, routine_timeline: 1, routine_skip_pause: 1, routine_effectiveness: 1, routine_effect_suggestions: 1, routine_effect_undo: 1, research_cockpit: 1, research_priority_controls: 1, research_cockpit_context: 1, research_memory: 1, research_memory_controls: 1, research_memory_context: 1, research_workflows: 1, research_workflow_preview: 1, research_workflow_permissions: 1, research_result_cards: 3, research_technical_indicators: 1, research_template_parameters: 1, research_run_comparison: 1, research_workflow_lineage: 1, research_evidence_timeline: 1, research_watch: 1, ai_research_duty: 1, ai_research_job_receipts: 1, ai_research_budget: 1, ai_provider_trust_gate: 1, ai_provider_synthetic_verification: 1, ai_provider_secret_isolation: 1, ai_provider_service_authorization: 1, ai_draft_review_receipts: 1, ai_service_management: 1, ai_global_budget_gate: 1, ai_onboarding_journey: 1, epaper_research_workflow: 1, epaper_gateway: 1 } },
 }): Response {
   return { ok, text: async () => body, json: async () => json } as Response
 }
 
 describe('DeepPulseView', () => {
+  it('drops an async status response after iframe unmount without throwing or creating a session', async () => {
+    const h = chanServices()
+    let resolveStatus!: (value: Awaited<ReturnType<typeof h.presets>>) => void
+    h.presets.mockImplementation(() => new Promise(resolve => { resolveStatus = resolve }))
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(
+      String(input) === ENTRY_PATH ? response(true, ENTRY_MARKER) : response(true))))
+    const view = render(<DeepPulseView ctx={h.ctx} />)
+    await waitFor(() => expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBeTruthy())
+    const frame = view.getByTitle('深脉 DeepPulse 金融工作台') as HTMLIFrameElement
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage')
+    await act(async () => { window.dispatchEvent(new MessageEvent('message', { source: frame.contentWindow,
+      origin: new URL(frame.src).origin, data: { type: 'dp-chan-status', version: 1, requestId: 'chan-status-00000001' } })) })
+    expect(h.presets).toHaveBeenCalledOnce()
+    view.unmount(); post.mockClear()
+    await act(async () => { resolveStatus({ result: { ok: true, value: { presets: [{ id: 'deeppulse-chan' }] } } }); await Promise.resolve() })
+    expect(post).not.toHaveBeenCalled()
+    expect(h.sessions.create).not.toHaveBeenCalled()
+  })
+
+  it('drops generation completion after iframe unmount without another prompt or outgoing receipt', async () => {
+    const h = chanServices()
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(
+      String(input) === ENTRY_PATH ? response(true, ENTRY_MARKER) : response(true))))
+    const view = render(<DeepPulseView ctx={h.ctx} />)
+    await waitFor(() => expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBeTruthy())
+    const frame = view.getByTitle('深脉 DeepPulse 金融工作台') as HTMLIFrameElement
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage')
+    await act(async () => { window.dispatchEvent(new MessageEvent('message', { source: frame.contentWindow,
+      origin: new URL(frame.src).origin, data: chanRequest() })); await Promise.resolve() })
+    await waitFor(() => expect(h.face.prompt).toHaveBeenCalledOnce())
+    view.unmount(); post.mockClear()
+    await act(async () => { h.finish(); await Promise.resolve() })
+    expect(post).not.toHaveBeenCalled()
+    expect(h.face.prompt).toHaveBeenCalledOnce()
+    expect(h.subscribers.size).toBe(0)
+  })
+
+  it('contains throwing postMessage on status, progress and final receipt without retrying generation', async () => {
+    const h = chanServices()
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(
+      String(input) === ENTRY_PATH ? response(true, ENTRY_MARKER) : response(true))))
+    const view = render(<DeepPulseView ctx={h.ctx} />)
+    await waitFor(() => expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBeTruthy())
+    const frame = view.getByTitle('深脉 DeepPulse 金融工作台') as HTMLIFrameElement
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage').mockImplementation(() => { throw new Error('iframe is closed') })
+    await act(async () => {
+      const dispatch = (data: unknown) => window.dispatchEvent(new MessageEvent('message', {
+        source: frame.contentWindow, origin: new URL(frame.src).origin, data,
+      }))
+      dispatch({ type: 'dp-chan-status', version: 1, requestId: 'chan-status-00000001' })
+      dispatch(chanRequest()); await Promise.resolve()
+    })
+    await waitFor(() => expect(h.face.prompt).toHaveBeenCalledOnce())
+    await act(async () => { h.finish(); await Promise.resolve() })
+    await waitFor(() => expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'dp-chan-generate-result', ok: true }), new URL(frame.src).origin))
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'dp-chan-status-result' }), new URL(frame.src).origin)
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'dp-chan-progress' }), new URL(frame.src).origin)
+    expect(h.face.prompt).toHaveBeenCalledOnce()
+  })
+
+  it.each([true, false])('Chan iframe messages require exact source and origin (same-origin: %s)', async sameOrigin => {
+    const h = chanServices()
+    h.face.prompt.mockRejectedValue(new Error('synthetic failure, no AI'))
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(
+      String(input) === ENTRY_PATH ? response(true, sameOrigin ? ENTRY_MARKER : '') : response(true))))
+    const view = render(<DeepPulseView ctx={h.ctx} />)
+    await waitFor(() => expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBeTruthy())
+    const frame = view.getByTitle('深脉 DeepPulse 金融工作台') as HTMLIFrameElement
+    const origin = new URL(frame.src, window.location.href).origin
+    const post = vi.spyOn(frame.contentWindow!, 'postMessage')
+    const dispatch = (data: unknown, source: Window, messageOrigin: string) => window.dispatchEvent(new MessageEvent('message', {
+      data, source, origin: messageOrigin,
+    }))
+    const status = { type: 'dp-chan-status', version: 1, requestId: 'chan-status-00000001' }
+    await act(async () => {
+      dispatch(status, window, origin)
+      dispatch(chanRequest(), window, origin)
+      dispatch(status, frame.contentWindow!, 'https://untrusted.invalid')
+      dispatch(chanRequest(), frame.contentWindow!, 'https://untrusted.invalid')
+      dispatch({ ...status, version: 2 }, frame.contentWindow!, origin)
+      dispatch({ ...status, requestId: 'bad' }, frame.contentWindow!, origin)
+      await Promise.resolve()
+    })
+    expect(h.presets).not.toHaveBeenCalled()
+    expect(h.sessions.create).not.toHaveBeenCalled()
+    expect(h.face.prompt).not.toHaveBeenCalled()
+    await act(async () => { dispatch(status, frame.contentWindow!, origin); await Promise.resolve() })
+    await waitFor(() => expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'dp-chan-status-result',
+      requestId: status.requestId, ready: true, version: 1 }), origin))
+    expect(h.sessions.create).not.toHaveBeenCalled()
+    await act(async () => { dispatch({ type: 'dp-chan-open', version: 1, sessionId: 'current-chat' }, frame.contentWindow!, origin) })
+    expect(h.sessions.open).not.toHaveBeenCalled()
+    await act(async () => { dispatch(chanRequest(), frame.contentWindow!, origin); await Promise.resolve() })
+    await waitFor(() => expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'dp-chan-generate-result',
+      requestId: chanRequest().requestId, snapshotId: chanRequest().snapshotId, ok: false,
+      sessionId: 'dp-chan-' + chanRequest().requestId }), origin))
+    expect(h.face.prompt).toHaveBeenCalledOnce()
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ type: 'dp-chan-progress',
+      sessionId: 'dp-chan-' + chanRequest().requestId }), origin)
+    expect(h.currentPrompt).not.toHaveBeenCalled()
+  })
+
+  it('preserves the exact iframe across transient and sustained failure, then recovers', async () => {
+    vi.useFakeTimers()
+    let healthy = true
+    const fetchMock = vi.fn((input: RequestInfo | URL) => Promise.resolve(
+      String(input) === ENTRY_PATH ? response(true, ENTRY_MARKER) : response(healthy)))
+    vi.stubGlobal('fetch', fetchMock)
+    const view = render(<DeepPulseView ctx={new Context()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    const frame = view.getByTitle('深脉 DeepPulse 金融工作台')
+    const src = frame.getAttribute('src')
+    healthy = false
+    fetchMock.mockClear()
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(view.getByText(/连接暂不稳定/)).toBeTruthy()
+    expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBe(frame)
+    // No port hopping once the user is inside a specific workbench.
+    expect(fetchMock.mock.calls.every(([url]) => String(url).includes(':8971/'))).toBe(true)
+    await act(async () => { await vi.advanceTimersByTimeAsync(60000) })
+    expect(view.getByText(/暂时无法连接数据服务/)).toBeTruthy()
+    expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBe(frame)
+    healthy = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(view.queryByText(/数据可能未更新/)).toBeNull()
+    expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBe(frame)
+    expect(frame.getAttribute('src')).toBe(src)
+  })
+
+  it.each([true, false])('keeps iframe src stable after a theme change and health recovery (same-origin: %s)', async (sameOrigin) => {
+    vi.useFakeTimers()
+    let healthy = true
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(
+      String(input) === ENTRY_PATH ? response(true, sameOrigin ? ENTRY_MARKER : '') : response(healthy))))
+    const view = render(<DeepPulseView ctx={new Context()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    const frame = view.getByTitle('深脉 DeepPulse 金融工作台') as HTMLIFrameElement
+    const src = frame.getAttribute('src')
+    expect(src).toBe(`${sameOrigin ? ENTRY_PATH : 'http://127.0.0.1:8971/'}?theme=light`)
+    const postMessage = vi.spyOn(frame.contentWindow!, 'postMessage')
+    await act(async () => { document.body.setAttribute('data-ds-dark-theme', ''); await Promise.resolve() })
+    expect(postMessage).toHaveBeenCalledWith({ type: 'dp-theme', theme: 'dark' }, '*')
+    healthy = false
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(view.getByText(/连接暂不稳定/)).toBeTruthy()
+    expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBe(frame)
+    expect(frame.getAttribute('src')).toBe(src)
+    healthy = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(view.queryByText(/数据可能未更新/)).toBeNull()
+    expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBe(frame)
+    expect(frame.getAttribute('src')).toBe(src)
+  })
+
+  it('describes initial failure without asserting that the process has exited', async () => {
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => Promise.resolve(
+      String(input) === ENTRY_PATH ? response(true, ENTRY_MARKER) : response(false))))
+    const view = render(<DeepPulseView ctx={new Context()} />)
+    await waitFor(() => expect(view.getByText('暂未连接到兼容的数据服务')).toBeTruthy())
+    expect(view.queryByTitle('深脉 DeepPulse 金融工作台')).toBeNull()
+    expect(view.queryByText('工作台数据服务未运行')).toBeNull()
+  })
+
+  it('keeps the mounted chart when a health request reaches the actual abort deadline', async () => {
+    vi.useFakeTimers()
+    let stall = false
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input) === ENTRY_PATH) return Promise.resolve(response(true, ENTRY_MARKER))
+      if (!stall) return Promise.resolve(response(true))
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new DOMException('timeout', 'AbortError')), { once: true })
+      })
+    }))
+    const view = render(<DeepPulseView ctx={new Context()} />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    const frame = view.getByTitle('深脉 DeepPulse 金融工作台')
+    stall = true
+    await act(async () => { await vi.advanceTimersByTimeAsync(34000) })
+    expect(view.getByText(/连接暂不稳定/)).toBeTruthy()
+    expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBe(frame)
+    stall = false
+    await act(async () => { view.getByText('重新检测').click(); await vi.advanceTimersByTimeAsync(1) })
+    expect(view.queryByText(/连接暂不稳定/)).toBeNull()
+    expect(view.getByTitle('深脉 DeepPulse 金融工作台')).toBe(frame)
+  })
+
   it('embeds the identified same-origin workbench entry', async () => {
     vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
       const url = String(input)
@@ -45,7 +439,7 @@ describe('DeepPulseView', () => {
       if (url === ENTRY_PATH) return Promise.resolve(response(true, '<!doctype html><title>DeepSeek Harness</title>'))
       if (url.includes(':8971/')) {
         return Promise.resolve(response(true, '', {
-          data: { version: '1.9.0', capabilities: { proactive_target: 1, disposition_receipts: 1, research_suggestion_inbox: 1, research_suggestion_preview: 1, research_handoff: 1, research_journey: 1, tdx_read_only: true } },
+          data: { version: '1.9.0', capabilities: { qmt_signal_bridge: 1, proactive_target: 1, disposition_receipts: 1, research_suggestion_inbox: 1, research_suggestion_preview: 1, research_handoff: 1, research_journey: 1, tdx_read_only: true } },
         }))
       }
       return Promise.resolve(response(true))
@@ -61,6 +455,17 @@ describe('DeepPulseView', () => {
 })
 
 describe('DeepPulse Harness bridge', () => {
+  it('maps the v2 task-space routes to the existing single-instance pages', () => {
+    expect(navOfHash('today')).toEqual({ page: 'overview' })
+    expect(navOfHash('market/emotion')).toEqual({ page: 'emotion' })
+    expect(navOfHash('market/structure')).toEqual({ page: 'ladder' })
+    expect(navOfHash('market/quote')).toEqual({ page: 'market' })
+    expect(navOfHash('focus')).toEqual({ page: 'watch' })
+    expect(navOfHash('research')).toEqual({ page: 'strategy' })
+    expect(navOfHash('settings/display')).toEqual({ page: 'epaper' })
+    expect(navOfHash('market')).toEqual({ page: 'market' })
+  })
+
   it('parses a notification deep link into its exact reminder and destination page', () => {
     expect(navOfHash('attention/event%3A601138%3Aearnings?page=watch')).toEqual({
       attentionId: 'event:601138:earnings', page: 'watch',
@@ -69,6 +474,10 @@ describe('DeepPulse Harness bridge', () => {
     expect(navOfHash('attention/research-watch%3A1?page=strategy&entityType=research_workflow&entityId=workflow%3A1&view=latest_change&fingerprint=0123456789abcdef01234567&runId=run%3A2')).toEqual({
       attentionId: 'research-watch:1', page: 'strategy', entityType: 'research_workflow',
       entityId: 'workflow:1', view: 'latest_change', fingerprint: '0123456789abcdef01234567', runId: 'run:2',
+    })
+    expect(navOfHash('attention/digest%3Amedium%3Aabc?page=overview&entityType=attention_digest&entityId=digest%3Amedium%3Aabc&view=attention_center&fingerprint=0123456789abcdef01234567')).toEqual({
+      attentionId: 'digest:medium:abc', page: 'overview', entityType: 'attention_digest',
+      entityId: 'digest:medium:abc', view: 'attention_center', fingerprint: '0123456789abcdef01234567',
     })
     expect(navOfHash('attention/event%3A1?page=overview&entityType=attention&entityId=https%3A%2F%2Fevil.test&view=evidence&fingerprint=0123456789abcdef01234567')).toEqual({
       attentionId: 'event:1', page: 'overview',
@@ -435,6 +844,48 @@ describe('DeepPulse Harness bridge', () => {
       researchMemoryItem: { id: 'memory:hypothesis:h1', conclusion: '行业有反馈，但一级来源不足' },
     } })
     expect(JSON.stringify(ask)).not.toContain('drop ')
+  })
+
+  it('keeps the active research result bounded for a trusted follow-up', () => {
+    const ask = normalizeDeepPulseAsk({
+      type: 'dp-ask', question: '最关键的证据是什么', context: {
+        activeResearchTask: {
+          modelVersion: 'research-task-result-v1', type: 'research_workflow_result',
+          taskKey: 'workflow:w1', workflowId: 'w1', runId: 'r1', resultFingerprint: 'fp1',
+          title: '工业富联趋势研究', question: '趋势和滚动高低参考位如何',
+          target: { type: 'stock', code: '601138', name: '工业富联', account: 'drop' },
+          dataAsOf: '2026-08-28T15:30:00+08:00',
+          readiness: { status: 'review_ready', label: '待判断', headline: '事实底稿已形成', summary: '等待判断', injected: 'drop' },
+          summary: { selectedSources: 5, usableSources: 5, degradedSources: 0, evidenceItems: 23, staleItems: 0, gapCount: 0, sameUpstreamGroups: 1 },
+          keyFacts: [{ sourceId: 'market_quote', title: '行情', detail: '连续日K 90条', asOf: '2026-08-28', rawEvidence: 'drop' }],
+          technicalAnalysis: {
+            modelVersion: 'technical-indicators-v1', status: 'ready', sourceId: 'market_quote',
+            observations: 90, asOf: '2026-08-28', lastClose: 62.13,
+            movingAverages: [{ period: 20, value: 63.2, distancePct: -1.69, injected: 'drop' }],
+            referenceLevels: [{ window: 20, low: { value: 58, date: '2026-08-02' }, high: { value: 70, date: '2026-08-12' } }],
+            boundary: '滚动高低点不是买卖信号', rawSeries: ['drop'],
+          },
+          limitations: ['相关性不等于因果'], nextChecks: ['核对公告原文'],
+          reviewState: 'waiting_for_user', factsRequireReview: true,
+          contextRef: { type: 'research_workflow_result', workflowId: 'w1', runId: 'r1', resultFingerprint: 'fp1', token: 'drop' },
+          targetRef: { page: 'strategy', entityType: 'research_workflow', entityId: 'w1', runId: 'r1', view: 'latest_result' },
+          boundary: '不构成投资建议', injected: 'drop root',
+        },
+      },
+    })
+    expect(ask).toMatchObject({ context: { activeResearchTask: {
+      workflowId: 'w1', runId: 'r1', resultFingerprint: 'fp1',
+      target: { code: '601138', name: '工业富联' },
+      summary: { usableSources: 5, evidenceItems: 23 },
+      keyFacts: [{ sourceId: 'market_quote', detail: '连续日K 90条' }],
+      technicalAnalysis: {
+        observations: 90, movingAverages: [{ period: 20, value: 63.2 }],
+        referenceLevels: [{ window: 20, low: { value: 58 }, high: { value: 70 } }],
+      },
+      contextRef: { workflowId: 'w1', runId: 'r1', resultFingerprint: 'fp1' },
+      automaticConclusion: false, automaticCompletion: false, automaticTradingAction: false,
+    } } })
+    expect(JSON.stringify(ask)).not.toContain('drop')
   })
 
   it('sanitizes AKShare research metrics while retaining freshness and final upstream', () => {

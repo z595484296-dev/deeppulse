@@ -172,6 +172,37 @@ class AttentionTriageTests(unittest.TestCase):
         self.assertEqual(group['unreadCount'], 0)
         self.assertEqual(group['disposition']['status'], 'pending')
 
+    def test_unreadable_legacy_item_is_safe_and_not_counted_as_actionable(self):
+        item = {
+            'id': 'hypothesis-review:legacy', 'kind': 'hypothesis_review',
+            'title': '????????', 'detail': '????????????', 'reason': '??????',
+            'page': 'strategy', 'hypothesisId': 'hypothesis:legacy',
+            'createdAt': NOW - 1000, 'expiresAt': NOW + 10000,
+        }
+        result = attention_triage.build_attention_triage([item], NOW)
+        row = result['groups'][0]
+        self.assertEqual(row['displayState'], 'legacy_unreadable')
+        self.assertFalse(row['actionable'])
+        self.assertEqual(row['unreadCount'], 0)
+        self.assertEqual(result['unreadGroupCount'], 0)
+        self.assertEqual(result['unreadRawCount'], 0)
+        self.assertEqual(result['historicalReviewCount'], 1)
+        self.assertNotIn('???', row['title'] + row['detail'] + row['reason'])
+        self.assertEqual(row['target']['entityId'], 'hypothesis:legacy')
+        self.assertTrue(row['contentQuality']['rawRecordPreserved'])
+
+    def test_unreadable_legacy_item_is_not_eligible_for_external_delivery(self):
+        item = {
+            'id': 'legacy:1', 'kind': 'event', 'priority': 'high', 'delivery': 'immediate',
+            'title': '????????', 'detail': '????????', 'reason': '????????',
+            'createdAt': NOW - 1000,
+        }
+        preferences = {'desktop': True, 'desktopEnabledAt': 0, 'mode': 'important',
+                       'quietEnabled': False, 'kindControls': {}, 'systemDigestMinutes': 30}
+        eligible, reason = server._delivery_eligible(item, preferences, 'desktop', NOW)
+        self.assertFalse(eligible)
+        self.assertEqual(reason, 'legacy_unreadable')
+
     def test_stale_target_cannot_write_disposition(self):
         old_profile = server.PROFILE_FILE
         with tempfile.TemporaryDirectory() as tmp:

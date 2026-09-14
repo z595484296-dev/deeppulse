@@ -34,7 +34,7 @@ internal static class Program
 internal sealed class HarnessForm : Form
 {
     private static readonly Uri HarnessUri = new("http://127.0.0.1:3080/");
-    private static readonly Version MinimumDeepPulseVersion = new(1, 22, 1);
+    private static readonly Version MinimumDeepPulseVersion = new(2, 4, 0);
     private static readonly int[] DeepPulsePorts = Enumerable.Range(8971, 10).ToArray();
     private static readonly Color Background = Color.FromArgb(11, 15, 25);
     private static readonly Color PanelBackground = Color.FromArgb(18, 24, 38);
@@ -634,10 +634,10 @@ internal sealed class HarnessForm : Form
                 || servicePlanPreview.ValueKind != JsonValueKind.Number
                 || !servicePlanPreview.TryGetInt32(out var servicePlanPreviewVersion)
                 || servicePlanPreviewVersion != 1
-                || !capabilities.TryGetProperty("service_plan_confirm", out var servicePlanConfirm)
-                || servicePlanConfirm.ValueKind != JsonValueKind.Number
-                || !servicePlanConfirm.TryGetInt32(out var servicePlanConfirmVersion)
-                || servicePlanConfirmVersion != 1
+                || !capabilities.TryGetProperty("service_plan_action", out var servicePlanAction)
+                || servicePlanAction.ValueKind != JsonValueKind.Number
+                || !servicePlanAction.TryGetInt32(out var servicePlanActionVersion)
+                || servicePlanActionVersion != 1
                 || !capabilities.TryGetProperty("routine_timeline", out var routineTimeline)
                 || routineTimeline.ValueKind != JsonValueKind.Number
                 || !routineTimeline.TryGetInt32(out var routineTimelineVersion)
@@ -682,6 +682,18 @@ internal sealed class HarnessForm : Form
                 || researchCockpitContext.ValueKind != JsonValueKind.Number
                 || !researchCockpitContext.TryGetInt32(out var researchCockpitContextVersion)
                 || researchCockpitContextVersion != 1
+                || !capabilities.TryGetProperty("research_result_return", out var researchResultReturn)
+                || researchResultReturn.ValueKind != JsonValueKind.Number
+                || !researchResultReturn.TryGetInt32(out var researchResultReturnVersion)
+                || researchResultReturnVersion != 1
+                || !capabilities.TryGetProperty("whale_research_result_context", out var whaleResearchResultContext)
+                || whaleResearchResultContext.ValueKind != JsonValueKind.Number
+                || !whaleResearchResultContext.TryGetInt32(out var whaleResearchResultContextVersion)
+                || whaleResearchResultContextVersion != 1
+                || !capabilities.TryGetProperty("whale_research_followup_watch", out var whaleResearchFollowupWatch)
+                || whaleResearchFollowupWatch.ValueKind != JsonValueKind.Number
+                || !whaleResearchFollowupWatch.TryGetInt32(out var whaleResearchFollowupWatchVersion)
+                || whaleResearchFollowupWatchVersion != 1
                 || !capabilities.TryGetProperty("research_memory", out var researchMemory)
                 || researchMemory.ValueKind != JsonValueKind.Number
                 || !researchMemory.TryGetInt32(out var researchMemoryVersion)
@@ -794,6 +806,14 @@ internal sealed class HarnessForm : Form
                 || chatActionReceipts.ValueKind != JsonValueKind.Number
                  || !chatActionReceipts.TryGetInt32(out var chatActionReceiptsVersion)
                  || chatActionReceiptsVersion != 1
+                 || !capabilities.TryGetProperty("chat_action_reconciliation", out var chatActionReconciliation)
+                 || chatActionReconciliation.ValueKind != JsonValueKind.Number
+                 || !chatActionReconciliation.TryGetInt32(out var chatActionReconciliationVersion)
+                 || chatActionReconciliationVersion != 1
+                 || !capabilities.TryGetProperty("attention_digest_navigation", out var attentionDigestNavigation)
+                 || attentionDigestNavigation.ValueKind != JsonValueKind.Number
+                 || !attentionDigestNavigation.TryGetInt32(out var attentionDigestNavigationVersion)
+                 || attentionDigestNavigationVersion != 1
                  || !capabilities.TryGetProperty("proactive_target", out var proactiveTarget)
                  || proactiveTarget.ValueKind != JsonValueKind.Number
                  || !proactiveTarget.TryGetInt32(out var proactiveTargetVersion)
@@ -802,6 +822,10 @@ internal sealed class HarnessForm : Form
                  || dispositionReceipts.ValueKind != JsonValueKind.Number
                  || !dispositionReceipts.TryGetInt32(out var dispositionReceiptsVersion)
                  || dispositionReceiptsVersion != 1
+                 || !capabilities.TryGetProperty("qmt_signal_bridge", out var qmtSignalBridge)
+                 || qmtSignalBridge.ValueKind != JsonValueKind.Number
+                 || !qmtSignalBridge.TryGetInt32(out var qmtSignalBridgeVersion)
+                 || qmtSignalBridgeVersion != 1
                  || !capabilities.TryGetProperty("epaper_research_workflow", out var epaperResearchWorkflow)
                 || epaperResearchWorkflow.ValueKind != JsonValueKind.Number
                 || !epaperResearchWorkflow.TryGetInt32(out var epaperResearchWorkflowVersion)
@@ -866,7 +890,7 @@ internal sealed class HarnessForm : Form
             ?? throw new InvalidOperationException("WebView2 初始化完成后未提供浏览器核心。");
         if (activeDeepPulseBaseUri is null)
         {
-            throw new InvalidOperationException("未找到兼容的深脉 1.42.8+ 数据服务。");
+            throw new InvalidOperationException("未找到兼容的深脉 2.4.0+ 数据服务。");
         }
         if (deepPulseBootstrapScriptId is not null)
         {
@@ -1067,6 +1091,17 @@ internal sealed class HarnessForm : Form
 
     private static string SanitizePage(string? value)
     {
+        var routes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) {
+            ["today"] = "overview", ["market/emotion"] = "emotion",
+            ["market/structure"] = "ladder", ["market/quote"] = "market",
+            ["focus"] = "watch", ["research"] = "strategy",
+            ["settings/data"] = "datasrc", ["settings/display"] = "epaper",
+            ["settings/about"] = "about"
+        };
+        if (value is not null && routes.TryGetValue(value.Trim().TrimStart('#', '/'), out var routed))
+        {
+            return routed;
+        }
         var allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
             "overview", "emotion", "market", "ladder", "watch",
             "strategy", "epaper", "datasrc", "about"

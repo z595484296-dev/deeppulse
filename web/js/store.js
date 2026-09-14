@@ -1,7 +1,7 @@
 /* 深脉 DeepPulse — 状态存储：会话状态 + 本机统一档案（各运行端共享） */
 
-import { api } from './api.js?v=1.42.8';
-import { normalizeAttentionPreferences } from './attention.js?v=1.42.3';
+import { api } from './api.js?v=2.5.14';
+import { normalizeAttentionPreferences } from './attention.js?v=2.5.14';
 
 export const state = {
   emotion: null,      // /api/emotion 数据
@@ -16,6 +16,7 @@ export const state = {
   eventImpact: null,
   hypotheses: null,
   cockpit: null,
+  serviceDesk: null,
   researchMemory: null,
   researchWorkflows: null,
   researchSuggestions: null,
@@ -26,6 +27,23 @@ export const bus = new EventTarget();
 
 export function emit(type, detail) {
   bus.dispatchEvent(new CustomEvent(type, { detail }));
+}
+
+let serviceDeskRequest = null;
+
+// Home and Whale join the same in-flight read so one refresh cannot overwrite
+// another with an older cockpit generation.
+export function refreshServiceDesk() {
+  if (!serviceDeskRequest) {
+    serviceDeskRequest = api.whaleServiceDesk().then(desk => {
+      state.serviceDesk = desk;
+      state.cockpit = desk.research;
+      emit('whale-service-desk', desk);
+      emit('research-cockpit', desk.research);
+      return desk;
+    }).finally(() => { serviceDeskRequest = null; });
+  }
+  return serviceDeskRequest;
 }
 
 const PROFILE_KEYS = {
@@ -65,7 +83,10 @@ export async function syncProfile() {
   const profile = await api.profile();
   const remote = (profile && profile.data) || {};
   const migration = {};
+  clearTimeout(profileTimers.get('alerts'));
+  profileTimers.delete('alerts');
   Object.entries(PROFILE_KEYS).forEach(([key, storageKey]) => {
+    if (key === 'alerts') return;
     if (Object.prototype.hasOwnProperty.call(remote, key)) {
       localStorage.setItem(storageKey, JSON.stringify(remote[key]));
     } else {
@@ -78,6 +99,19 @@ export async function syncProfile() {
     }
   });
   if (Object.keys(migration).length) await api.saveProfile(migration);
+  if (Object.prototype.hasOwnProperty.call(remote, 'alerts')) {
+    localStorage.setItem(ALERTS_KEY, JSON.stringify(Array.isArray(remote.alerts) ? remote.alerts : []));
+  } else {
+    let legacyAlerts = [];
+    try { legacyAlerts = JSON.parse(localStorage.getItem(ALERTS_KEY) || '[]'); } catch { /* 空迁移 */ }
+    if (Array.isArray(legacyAlerts) && legacyAlerts.length) {
+      const imported = await api.migratePriceAlerts(legacyAlerts);
+      localStorage.setItem(ALERTS_KEY, JSON.stringify(imported.alerts || []));
+    } else {
+      // 空来源不在服务端写入迁移标记，给其他设备的真实旧提醒保留迁移机会。
+      localStorage.setItem(ALERTS_KEY, '[]');
+    }
+  }
   emit('watch', loadWatch());
   emit('alerts', loadAlerts());
   emit('journal', loadJournal());
@@ -168,30 +202,19 @@ export function loadAlerts() {
   catch { return []; }
 }
 
-export function saveAlerts(list) {
-  localStorage.setItem(ALERTS_KEY, JSON.stringify(list));
-  persistProfile('alerts', list);
-  emit('alerts', list);
+export function applyServerAlerts(list) {
+  const clean = Array.isArray(list) ? list : [];
+  clearTimeout(profileTimers.get('alerts'));
+  profileTimers.delete('alerts');
+  localStorage.setItem(ALERTS_KEY, JSON.stringify(clean));
+  emit('alerts', clean);
+  return clean;
 }
 
-export function addAlert({ code, name, dir, price }) {
-  const list = loadAlerts();
-  list.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), code, name, dir, price, triggered: false, ts: Date.now() });
-  saveAlerts(list);
-}
-
-export function removeAlert(id) {
-  saveAlerts(loadAlerts().filter(a => a.id !== id));
-}
-
-export function markTriggered(id) {
-  const list = loadAlerts();
-  const it = list.find(a => a.id === id);
-  if (it && !it.triggered) {
-    it.triggered = true;
-    it.triggered_at = Date.now();
-    saveAlerts(list);
-  }
+export async function markTriggered(id) {
+  const result = await api.checkPriceAlert(id);
+  applyServerAlerts(result.alerts || []);
+  return result;
 }
 
 /* ---------------- 情绪日记（localStorage） ---------------- */

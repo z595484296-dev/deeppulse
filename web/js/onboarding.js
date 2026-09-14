@@ -1,7 +1,7 @@
-/* 深脉 DeepPulse — 首次启动引导（四步闭环：看体温→问蚂小财→深聊→建自选）
+/* 深脉 DeepPulse — 首次启动引导（四步闭环：看体温→问鲸小财→深聊→建关注）
    设计原则：只讲「干什么」，不讲「是什么」；每步可跳过；完成即永不再扰。 */
 
-import { EMBEDDED } from './bridge.js?v=1.42.3';
+import { EMBEDDED } from './bridge.js?v=2.5.14';
 
 const KEY = 'dp_onboarded_v1';
 
@@ -14,7 +14,7 @@ const STEPS = [
   },
   {
     icon: '🐜',
-    title: '有事问蚂小财',
+    title: '有事问鲸小财',
     desc: '首页对话面板或右下角悬浮球都能找到我。试试：<b>「今天情绪怎么样」</b>、' +
       '<b>「帮我看看贵州茅台」</b>、<b>「打开涨停梯队」</b>——一句话调度全局。',
   },

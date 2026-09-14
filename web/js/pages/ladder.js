@@ -1,8 +1,8 @@
 /* 深脉 DeepPulse — 涨停梯队页 */
 
-import { api } from '../api.js?v=1.42.8';
-import { hbarChart } from '../charts.js?v=1.42.3';
-import { esc, fmtSeal, fmtPrice, fmtBig, fmtPct, pctClass } from '../util.js?v=1.42.3';
+import { api } from '../api.js?v=2.5.14';
+import { hbarChart } from '../charts.js?v=2.5.14';
+import { esc, fmtSeal, fmtPrice, fmtBig, fmtPct, pctClass } from '../util.js?v=2.5.14';
 
 let built = false;
 let mode = 'ZT';
@@ -66,7 +66,7 @@ export function init(container) {
     }
     const chip = e.target.closest('.chip');
     if (chip) {
-      document.querySelector('.nav-item[data-page="market"]').click();
+      document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'market' } }));
       document.dispatchEvent(new CustomEvent('open-quote', {
         detail: { code: chip.dataset.code, name: chip.dataset.name },
       }));
@@ -77,7 +77,7 @@ export function init(container) {
         // 龙虎榜：打开席位明细弹层
         openSeats(container, row.dataset.code, row.dataset.name);
       } else {
-        document.querySelector('.nav-item[data-page="market"]').click();
+        document.dispatchEvent(new CustomEvent('nav', { detail: { page: 'market' } }));
         document.dispatchEvent(new CustomEvent('open-quote', {
           detail: { code: row.dataset.code, name: row.dataset.name },
         }));

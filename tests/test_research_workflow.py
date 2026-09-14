@@ -443,6 +443,42 @@ class ResearchWorkflowServerTests(unittest.TestCase):
         self.assertEqual(result['workflows']['watchSummary']['active'], 1)
         self.assertEqual(result['updated']['watch']['delivery'], 'center_only')
 
+    def test_result_bound_watch_confirm_is_idempotent_and_revalidates_context(self):
+        workflow_preview = preview_workflow(draft(reminderEnabled=False), now=NOW)
+        workflow = create_workflow(workflow_preview,
+                                   [row['id'] for row in workflow_preview['permissions']] + ['confirm:create'], NOW)
+        workflow, run = record_run(workflow, [
+            {'sourceId': 'official_disclosures', 'status': 'ok', 'evidence': []},
+            {'sourceId': 'market_quote', 'status': 'ok', 'evidence': []},
+            {'sourceId': 'akshare_macro', 'status': 'ok', 'evidence': []},
+        ], NOW)
+        options = {'frequency': 'close', 'delivery': 'center_only',
+                   'expiresAt': '2026-08-28T23:59:00+08:00'}
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.object(server, 'PROFILE_FILE', os.path.join(folder, 'profile.json')), \
+                patch.object(server, 'now_bj', return_value=NOW):
+            server.save_profile({'research_workflows': [workflow]})
+            context_ref = server._research_task_result(workflow, run)['contextRef']
+            preview = server.mutate_research_workflow('watch_preview', {
+                'workflowId': workflow['id'], 'options': options, 'contextRef': context_ref,
+            })['preview']
+            payload = {
+                'workflowId': workflow['id'], 'options': options, 'contextRef': context_ref,
+                'previewId': preview['previewId'],
+                'watchStateFingerprint': preview['watchStateFingerprint'],
+                'clientRequestId': 'watch-confirm-1',
+                'confirmations': [row['id'] for row in preview['permissions']] + ['confirm:watch'],
+            }
+            first = server.mutate_research_workflow('watch_confirm', payload)
+            second = server.mutate_research_workflow('watch_confirm', payload)
+            saved = server.load_profile()['data']
+        self.assertFalse(first['noChange'])
+        self.assertTrue(second['noChange'])
+        self.assertEqual(first['receipt']['id'], second['receipt']['id'])
+        self.assertEqual(first['updated']['watch']['startedAt'], second['updated']['watch']['startedAt'])
+        self.assertEqual(len([row for row in saved['research_workflow_receipts']
+                              if row.get('kind') == 'watch_authorization']), 1)
+
     def test_watch_baseline_is_silent_and_new_evidence_is_deduplicated(self):
         watched = self._watched_workflow()
         run_time = datetime(2026, 8, 24, 10, 0, tzinfo=BJC)

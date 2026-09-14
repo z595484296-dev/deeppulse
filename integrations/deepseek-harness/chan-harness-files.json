@@ -1,0 +1,33 @@
+{
+  "harnessFiles": [
+    { "source": "runtime/packages/client/runtime/src/client/contract/sessions.ts", "target": "packages/client/runtime/src/client/contract/sessions.ts" },
+    { "source": "runtime/packages/client/runtime/src/client/sessions/manager.ts", "target": "packages/client/runtime/src/client/sessions/manager.ts" },
+    { "source": "runtime/packages/client/runtime/src/client/sessions/service.ts", "target": "packages/client/runtime/src/client/sessions/service.ts" },
+    { "source": "runtime/packages/test-support/client-runtime/src/sessions.ts", "target": "packages/test-support/client-runtime/src/sessions.ts" },
+    { "source": "runtime/packages/client/runtime/README.md", "target": "packages/client/runtime/README.md" },
+    { "source": "runtime/packages/client/runtime/README.zh.md", "target": "packages/client/runtime/README.zh.md" },
+    { "source": "tests/deeppulse-sessions.client.spec.ts", "target": "packages/client/runtime/tests/deeppulse-sessions.client.spec.ts" },
+    { "source": "tests/deeppulse-chan-preset.spec.ts", "target": "packages/preset/agent-presets/tests/deeppulse-chan-preset.spec.ts" },
+    { "source": "presets/deeppulse-chan/agent.cordis.yml", "target": "packages/preset/agent-presets/tests/fixtures/chan-presets/deeppulse-chan/agent.cordis.yml" },
+    { "source": "presets/deeppulse-chan/snapshot-policy.mjs", "target": "packages/preset/agent-presets/tests/fixtures/chan-presets/deeppulse-chan/snapshot-policy.mjs" },
+    { "source": "presets/deeppulse-chan/skill-manifest.json", "target": "packages/preset/agent-presets/tests/fixtures/chan-presets/deeppulse-chan/skill-manifest.json" },
+    { "source": "presets/deeppulse-chan/skills/deeppulse-chan-analysis/SKILL.md", "target": "packages/preset/agent-presets/tests/fixtures/chan-presets/deeppulse-chan/skills/deeppulse-chan-analysis/SKILL.md" },
+    { "source": "chan-harness-decision.md", "target": ".agents/notes/implemented/architecture/2026-09-14-deeppulse-frozen-chart-explanation.md" },
+    { "source": "chan-harness-decision.zh.md", "target": ".agents/notes/implemented/architecture/2026-09-14-deeppulse-frozen-chart-explanation.zh.md" },
+    { "source": "runtime/packages/client/runtime/tests/fake-api.client.ts", "target": "packages/client/runtime/tests/fake-api.client.ts" },
+    { "source": "snapshot/examples/headless-agent/deeppulse-chan.cordis.snapshot.yml", "target": "examples/headless-agent/deeppulse-chan.cordis.snapshot.yml" },
+    { "source": "snapshot/examples/headless-agent/tests/deeppulse-chan.snapshot.ts", "target": "examples/headless-agent/tests/deeppulse-chan.snapshot.ts" },
+    { "source": "snapshot/examples/headless-agent/tests/fixtures/deeppulse-chan-agent.mjs", "target": "examples/headless-agent/tests/fixtures/deeppulse-chan-agent.mjs" },
+    { "source": "snapshot/examples/headless-agent/tests/deeppulse-chan-snapshots/input.txt", "target": "examples/headless-agent/tests/deeppulse-chan-snapshots/input.txt" },
+    { "source": "snapshot/examples/headless-agent/tests/deeppulse-chan-snapshots/snapshot.json", "target": "examples/headless-agent/tests/deeppulse-chan-snapshots/snapshot.json" },
+    { "source": "snapshot/examples/headless-agent/tests/deeppulse-chan-snapshots/answer.json", "target": "examples/headless-agent/tests/deeppulse-chan-snapshots/answer.json" },
+    { "source": "snapshot/examples/headless-agent/tests/deeppulse-chan-snapshots/replay.jsonl", "target": "examples/headless-agent/tests/deeppulse-chan-snapshots/replay.jsonl" },
+    { "source": "snapshot/examples/headless-agent/tests/deeppulse-chan-snapshots/replay.override.json", "target": "examples/headless-agent/tests/deeppulse-chan-snapshots/replay.override.json" },
+    { "source": "snapshot/examples/headless-agent/tests/deeppulse-chan-snapshots/session.expected.jsonl", "target": "examples/headless-agent/tests/deeppulse-chan-snapshots/session.expected.jsonl" }
+  ],
+  "preset": {
+    "id": "deeppulse-chan",
+    "sourceDirectory": "presets/deeppulse-chan",
+    "targetRelativeToDshHome": ".agent-presets/deeppulse-chan"
+  }
+}

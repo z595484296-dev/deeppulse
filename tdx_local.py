@@ -9,8 +9,10 @@
 import json
 import os
 import platform
+import re
 import subprocess
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone, timedelta
 
@@ -40,6 +42,19 @@ _signed_install_cache = None
 
 class TdxLocalError(RuntimeError):
     pass
+
+
+def _local_opener():
+    # 本机 RPC 不应经过系统/环境代理，也不依赖调用方安装的全局 opener。
+    # 不修改全局网络配置，以免影响公开行情的代理设置。
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def _connection_refused(exc):
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    return (isinstance(reason, ConnectionRefusedError) or
+            getattr(reason, 'winerror', None) == 10061 or
+            getattr(reason, 'errno', None) in (10061, 111))
 
 
 def _now_iso():
@@ -181,11 +196,16 @@ def rpc_call(method, params=None, timeout=2.5):
     )
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _local_opener().open(request, timeout=timeout) as response:
             if response.status != 200:
                 raise TdxLocalError('HTTP %s' % response.status)
             body = response.read().decode('utf-8', 'replace')
     except Exception as exc:
+        if _connection_refused(exc):
+            raise TdxLocalError(
+                'TQ-Local 本机接口 127.0.0.1:17709 拒绝连接：行情服务尚未就绪或已退出。'
+                '请保持通达信客户端运行，等待进入主界面后重试；若仍失败，请检查客户端的 '
+                'TQ-Local 服务。无需开放防火墙或更换数据源。') from exc
         raise TdxLocalError('TQ-Local 连接失败：%s' % exc) from exc
     latency_ms = int((time.monotonic() - started) * 1000)
     try:
@@ -366,6 +386,27 @@ def quote(code):
     }
 
 
+def _market_timestamp(value):
+    """严格转换上游紧凑日期；不猜测时间戳单位或更改交易日期。"""
+    text = str(value or '').strip()
+    formats = {
+        r'[0-9]{8}': '%Y%m%d',
+        r'[0-9]{12}': '%Y%m%d%H%M',
+        r'[0-9]{14}': '%Y%m%d%H%M%S',
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}': '%Y-%m-%d',
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}': '%Y-%m-%d %H:%M',
+        r'[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}:[0-9]{2}': '%Y-%m-%d %H:%M:%S',
+    }
+    for pattern, fmt in formats.items():
+        if re.fullmatch(pattern, text):
+            try:
+                date = datetime.strptime(text.replace('T', ' '), fmt)
+                return date.strftime('%Y-%m-%d %H:%M:%S' if '%H' in fmt else '%Y-%m-%d')
+            except ValueError:
+                break
+    raise TdxLocalError('TQ-Local K线包含无效日期或时间，交给公开行情备援')
+
+
 def kline(code, n=320, klt=101, fqt=1, explicit_code=None):
     standard = explicit_code or stock_code(code)
     period = {101: '1d', 102: '1w', 103: '1mon'}.get(int(klt), '1d')
@@ -382,15 +423,21 @@ def kline(code, n=320, klt=101, fqt=1, explicit_code=None):
         open_ = _number(_get_ci(item, 'Open'))
         high = _number(_get_ci(item, 'High'))
         low = _number(_get_ci(item, 'Low'))
-        pct = ((close - previous) / previous * 100) if previous else 0.0
-        amp = ((high - low) / previous * 100) if previous else 0.0
+        pct = ((close - previous) / previous * 100) if previous else None
+        amp = ((high - low) / previous * 100) if previous else None
+        stamp = _market_timestamp(_get_ci(item, 'Date') or _get_ci(item, 'Time'))
+        if rows and stamp <= rows[-1]['date']:
+            raise TdxLocalError('TQ-Local K线日期重复或逆序，交给公开行情备援')
+        amount = _number(_get_ci(item, 'Amount'), None)
         rows.append({
-            'date': str(_get_ci(item, 'Date') or _get_ci(item, 'Time') or ''),
+            'date': stamp,
             'open': open_, 'close': close, 'high': high, 'low': low,
-            'volume': _number(_get_ci(item, 'Volume')),
-            'amount': _number(_get_ci(item, 'Amount')) * 10000,
-            'amp': amp, 'pct': pct, 'chg': close - previous if previous else 0.0,
-            'turn': 0.0,
+            'volume': _number(_get_ci(item, 'Volume'), None),
+            'amount': amount * 10000 if amount is not None else None,
+            'amp': amp, 'pct': pct, 'chg': close - previous if previous else None,
+            'pct_basis': 'previous_adjusted_close' if previous else 'unavailable',
+            'pct_reference_date': rows[-1]['date'] if previous and rows else None,
+            'turn': None,
         })
         previous = close
     if not rows:
@@ -399,10 +446,23 @@ def kline(code, n=320, klt=101, fqt=1, explicit_code=None):
     if len(rows) < minimum:
         raise TdxLocalError('TQ-Local 本地K线仅有 %d/%d 条，交给公开行情备援' %
                             (len(rows), minimum))
+    rows = rows[-int(n):]
+    calendar_gaps = []
+    if period == '1d':
+        for left, right in zip(rows, rows[1:]):
+            days = (datetime.fromisoformat(right['date']) - datetime.fromisoformat(left['date'])).days
+            if days > 10:
+                calendar_gaps.append({'from': left['date'], 'to': right['date'], 'calendar_days': days})
     return {
-        'name': str(code), 'code': str(code), 'pre': None, 'rows': rows[-int(n):],
+        'name': str(code), 'code': str(code), 'pre': None, 'rows': rows,
         'source': 'tdx_local', 'source_name': '通达信 TQ-Local',
         'latency_ms': call['latency_ms'],
+        'history_quality': {
+            'continuity': 'unverified', 'calendar_gaps': calendar_gaps,
+            'note': ('本地日K存在超过10个自然日的跨度，请核对客户端盘后历史是否已补齐；'
+                     '该跨度不是已确认缺失的交易日，不能当作完整连续样本。' if calendar_gaps else
+                     '本地历史尚未与完整交易日历核验；返回条数不代表交易日连续完整。'),
+        },
     }
 
 

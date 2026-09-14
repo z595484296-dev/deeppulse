@@ -8,7 +8,7 @@
                     {type:'dp-generate-result', requestId, ok, reply?, error?}
                     {type:'dp-nav', page?, code?, name?} 跳转页面/个股 */
 
-import { applyChartTheme } from './charts.js?v=1.42.3';
+import { applyChartTheme } from './charts.js?v=2.5.14';
 
 export const EMBEDDED = (() => {
   try {
@@ -177,6 +177,7 @@ export function boundedContext(value) {
     const emotion = plain.emotionAnalysis || {};
     const reduced = {
       ...plain,
+      activeResearchTask: plain.activeResearchTask || null,
       eventImpact: plain.eventImpact ? {
         ...plain.eventImpact,
         items: (plain.eventImpact.items || []).slice(0, 4),
@@ -245,6 +246,7 @@ export function boundedContext(value) {
         automaticTradingActions: reduced.researchCockpit.automaticTradingActions,
       } : null,
       researchCockpitItem: reduced.researchCockpitItem || null,
+      activeResearchTask: reduced.activeResearchTask || null,
       researchMemory: reduced.researchMemory ? {
         modelVersion: reduced.researchMemory.modelVersion,
         summary: reduced.researchMemory.summary,
@@ -395,8 +397,8 @@ export function initBridge() {
         })), 60);
       }
       if (d.attentionId) {
-        const entityTypes = new Set(['research_workflow', 'research_hypothesis', 'research_suggestion', 'security', 'data_component', 'service_recommendation', 'observation_rule', 'review_day', 'attention']);
-        const views = new Set(['latest_change', 'latest_result', 'review', 'detail', 'alert', 'context', 'diagnostics', 'service_manager', 'last_trigger', 'calendar', 'evidence']);
+        const entityTypes = new Set(['research_workflow', 'research_hypothesis', 'research_suggestion', 'security', 'data_component', 'service_recommendation', 'observation_rule', 'review_day', 'attention', 'attention_digest']);
+        const views = new Set(['latest_change', 'latest_result', 'review', 'detail', 'alert', 'context', 'diagnostics', 'service_manager', 'last_trigger', 'calendar', 'evidence', 'attention_center']);
         const safeId = value => {
           const text = String(value || '').trim().slice(0, 160);
           return text && !/[<>\\]/.test(text) && !text.includes('://') ? text : '';

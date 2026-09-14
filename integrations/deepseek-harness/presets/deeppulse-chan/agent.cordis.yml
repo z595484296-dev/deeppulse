@@ -1,0 +1,2 @@
+- id: deeppulse-chan-isolation
+  name: ./snapshot-policy.mjs
